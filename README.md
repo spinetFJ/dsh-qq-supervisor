@@ -61,11 +61,12 @@ OneBot 11 QQ supervisor plugin for [DeepSeek Harness](https://github.com/deepsee
 
 要求：**DSH `^0.4.0-rc.1`**、Node `>=22.13`（使用内置 `node:sqlite`）、pnpm。主要验证平台为 Windows（PowerShell 工具）；其它平台请先确认 DSH 的 Shell 等服务可用。
 
-- **npm（发布后）**：在 DSH agent 里调用
+- **git 远程（推荐，agent 可直接安装）**：在 DSH agent 里调用
   ```text
-  plugin_manager action="install_bundle" target="dsh-qq-supervisor"
+  plugin_manager action="install_bundle" target="git+https://github.com/spinetFJ/dsh-qq-supervisor.git"
   ```
-- **git clone / 本地目录**：克隆本仓库到持久目录，`pnpm install --frozen-lockfile`，然后在 DSH 的 **Plugins** 页选择 *Add plugin* 安装该目录；或用 `plugin_manager action="install_bundle" target="<本包绝对路径>"`。
+- **本地目录**：克隆本仓库到持久目录，`pnpm install --frozen-lockfile`，然后在 DSH 的 **Plugins** 页选择 *Add plugin* 安装该目录；或用 `plugin_manager action="install_bundle" target="<本包绝对路径>"`。
+- **npm（尚未发布）**：发布到 npm 后可 `plugin_manager action="install_bundle" target="dsh-qq-supervisor"` 按名安装。
 
 安装后启用并按提示重启 / 重载 DSH。插件会创建工作区（默认 `~/Q-dsh-workspace`）和一个名为 **QQ 总控** 的会话。
 
