@@ -52,8 +52,7 @@ import {
   writeWorkspaceFile,
 } from './workspace-editor.js'
 import { WORKSPACE_ROUTE_PREFIX, createWorkspaceHandler } from './workspace-route.js'
-import { buildTools, SUPERVISOR_NATIVE_TOOL_NAMES } from './tools/index.js'
-import { buildPromptText } from './prompt.js'
+import { buildTools } from './tools/index.js'
 import { ApprovalRelay } from './approval-relay.js'
 import { clipUtf8, formatLocalIso, splitText } from './lib/text.js'
 import { QQHistoryStore, authorizeHistoryChat, normalizeHistorySearch, resolveHistoryScope } from './history.js'
@@ -73,6 +72,7 @@ import { MemeService } from './services/meme-service.js'
 import { ReactionsService } from './services/reactions-service.js'
 import { AutoRecallService } from './services/auto-recall-service.js'
 import { MemoryService } from './services/memory-service.js'
+import { SupervisorSessionService } from './services/supervisor-session-service.js'
 import { LocalDocsIndex } from './local-docs.js'
 import { installSupervisorSelfReloadGuard } from './safe-reload.js'
 import { assertQqStyleSendAllowed } from './qq-style-gate.js'
@@ -80,10 +80,6 @@ import { reasoningTextFromMessage } from './send-semantic-query.js'
 import { SendRecallService } from './send-recall.js'
 import { SendRecallStream } from './send-recall-stream.js'
 import { installQqCompactionGuard } from './compaction-persona.js'
-import {
-  installSupervisorToolSurfaceOverlay,
-  slimSupervisorPromptAssembly,
-} from './supervisor-surface.js'
 import {
   expandForwardMessages,
   extractForwardMessages,
@@ -94,9 +90,6 @@ import { buildInterruptedOutboundContent, isAbortedQqChatOutbound } from './inte
 import { fetchDeepSeekImageSearch, resolveImageSearchMode } from './image-search.js'
 import { OWNER_QQ } from './owner.js'
 import {
-  SessionCompletionNotifier,
-  buildSessionCompletionNotice,
-  completionFromEvents,
   isOrdinarySessionAgent,
 } from './session-notifications.js'
 import { attachSessionToWorkspace, ensureWorkspace, workspaceMainDirectory, workspaceTitleForPath } from './dsh/workspace.js'
@@ -111,8 +104,7 @@ const HISTORY_BACKFILL_INTERVAL_MS = 6 * 60 * 60 * 1000
 const OUTBOUND_FILE_ECHO_TTL_MS = 10 * 60 * 1000
 const MAX_RECENT_OUTBOUND_FILES = 100
 export const MISSING_SEND_REMINDER_TEXT = '系统提醒：上一轮没有成功调用发送 QQ 的工具（qq_chat send / send_file / send_poke），对方没有收到你的回复。如果本该在 QQ 回复，请现在补发；不需要的话忽略本条。'
-export const QQ_PERSONA_PREFIX_ORDER = -2000
-export const QQ_OPERATING_PROMPT_ORDER = 9000
+export { QQ_PERSONA_PREFIX_ORDER, QQ_OPERATING_PROMPT_ORDER } from './prompt.js'
 
 function compact(value) {
   return Object.fromEntries(Object.entries(value).filter(([, entry]) => entry !== undefined))
@@ -234,6 +226,10 @@ export class QQSupervisorRuntime {
     // MEMORY.md cache, qq_memory writes, the semantic store and the history
     // index lifecycle live in their own service; shared state stays here too.
     this.memoryService = new MemoryService(this)
+    // Supervisor session lifecycle (ensure/create/adopt/fork/archive, agent
+    // attachment), self-compaction and completion notices live in their own
+    // service; all shared state stays on this runtime (service.rt).
+    this.supervisorSessionService = new SupervisorSessionService(this)
   }
 
   log(level, ...args) {
@@ -371,9 +367,9 @@ export class QQSupervisorRuntime {
       log: (level, message) => this.log(level, message),
     })
 
-    this.offAgentCreated = subscribe(this.ctx, DSH_EVENTS.agentCreated, payload => this.#onAgentCreated(payload))
-    this.offAgentDisposed = subscribe(this.ctx, DSH_EVENTS.agentDisposed, payload => this.#onAgentDisposed(payload))
-    this.#installSessionCompletionNotifications()
+    this.offAgentCreated = subscribe(this.ctx, DSH_EVENTS.agentCreated, payload => this.onAgentCreated(payload))
+    this.offAgentDisposed = subscribe(this.ctx, DSH_EVENTS.agentDisposed, payload => this.onAgentDisposed(payload))
+    this.installSessionCompletionNotifications()
     this.offAgentStatus = subscribe(this.ctx, DSH_EVENTS.agentStatus, ({ agent, status }) => {
       this.observeAgentStatus(agent, status)
     }, { global: true })
@@ -432,7 +428,7 @@ export class QQSupervisorRuntime {
     }
 
     try {
-      await this.#ensureSupervisor()
+      await this.ensureSupervisor()
     } catch (error) {
       this.log('error', `could not initialize supervisor session: ${String(error?.message ?? error)}`)
       this.sessionInitError = String(error?.message ?? error)
@@ -577,20 +573,6 @@ export class QQSupervisorRuntime {
     }))
   }
 
-  #installSessionCompletionNotifications() {
-    if (this.config.sessionCompletionNotify !== true) return
-    this.sessionCompletionNotifier = new SessionCompletionNotifier({
-      quietMs: this.config.sessionCompletionQuietMs,
-      getAgent: id => lookupService(this.ctx, 'agents')?.get?.(id),
-      collect: agent => this.collectSessionCompletion(agent),
-      notify: async completions => {
-        const notice = buildSessionCompletionNotice(completions)
-        if (notice.length > 0) await this.notifySupervisor(notice, 'immediate')
-        },
-        log: message => this.log('warn', message),
-      })
-    }
-
   /**
    * @param {any} agent
    * @param {'idle' | 'running'} status
@@ -602,7 +584,7 @@ export class QQSupervisorRuntime {
         && this.sessionId !== undefined
         && String(agent?.id ?? '') === String(this.sessionId)
       ) {
-        this.#maybeStartSelfCompaction(agent)
+        this.maybeStartSelfCompaction(agent)
         return
       }
       if (this.sessionCompletionNotifier === undefined) return
@@ -610,7 +592,7 @@ export class QQSupervisorRuntime {
     this.sessionCompletionNotifier.observe(agent, status)
   }
 
-  #resetQqTurnTracking() {
+  resetQqTurnTracking() {
     this.qqTurnStates.clear()
     this.trackedPrompts.clear()
     this.currentQqTurn = undefined
@@ -755,218 +737,46 @@ export class QQSupervisorRuntime {
     if (state !== undefined) state.sent = true
   }
 
-  /**
-   * Queue one manual compaction of the supervisor's own session. It runs via
-   * the same agent-scoped `/compact` command that the DSH client uses, but
-   * only after the current turn becomes idle. The tool call itself cannot
-   * compact synchronously because manual compaction requires an idle agent.
-   *
-   * @param {string | undefined} sessionId
-   */
-  requestSelfCompaction(sessionId) {
-    if (this.stopping) throw new Error('the QQ supervisor is stopping; compaction cannot be scheduled')
-    if (sessionId !== undefined && sessionId !== null && String(sessionId) !== String(this.sessionId)) {
-      throw new Error('compact is available only for the supervisor\'s own session; omit session_id or pass the current session id')
-    }
-    const target = String(this.sessionId ?? '')
-    if (target.length === 0) throw new Error('the supervisor session is not initialized')
-    if (this.selfCompactionTask !== undefined) {
-      return { status: 'running', sessionId: target, message: 'a self-compaction is already running' }
-    }
-    if (this.selfCompactionPending) {
-      return { status: 'already_scheduled', sessionId: target, when: 'after_current_turn', message: 'a self-compaction is already scheduled for the end of the current turn' }
-    }
-    const agents = lookupService(this.ctx, 'agents')
-    const agent = agents?.get?.(this.sessionId)
-    if (agent === undefined || agent === null) throw new Error('the live supervisor agent is unavailable; cannot schedule compaction')
-    const access = this.#selfCompactionAccess(agent)
-    if (!access.hasCommand && typeof access.compaction?.compactNow !== 'function') {
-      const error = new Error('this supervisor session has no `/compact` command or manual compaction service available')
-      error.code = 'COMPACTION_UNAVAILABLE'
-      throw error
-    }
-    this.selfCompactionPending = true
-    if (agent.status === 'idle') this.#maybeStartSelfCompaction(agent)
-    return {
-      status: 'scheduled',
-      sessionId: target,
-      when: 'after_current_turn',
-      message: 'native /compact will run after this turn becomes idle; do not wait inside the current turn',
-    }
-  }
+  // -------------------------------------------------------------------------
+  // Supervisor session lifecycle, self-compaction and completion notices
+  // (delegates; implementations live in SupervisorSessionService)
+  // -------------------------------------------------------------------------
 
-  /** @param {any} agent */
-  #selfCompactionAccess(agent) {
-    const commands = lookupService(this.ctx, 'commands')
-    let commandAvailable = false
-    try {
-      commandAvailable = typeof commands?.execute === 'function'
-        && (typeof commands.find !== 'function' || commands.find(agent, 'compact') !== undefined)
-    } catch { /* the direct compaction service below is still usable */ }
-    const compaction = (agent?.ctx ? lookupService(agent.ctx, 'compaction') : undefined) ?? lookupService(this.ctx, 'compaction')
-    return {
-      commands,
-      hasCommand: commandAvailable,
-      compaction,
-    }
-  }
+  /** Resolve or create the durable supervisor session; implementation lives in SupervisorSessionService. */
+  async ensureSupervisor() { return await this.supervisorSessionService.ensureSupervisor() }
 
-  /** @param {any} agent */
-  #maybeStartSelfCompaction(agent) {
-    if (this.stopping || !this.selfCompactionPending || this.selfCompactionTask !== undefined) return
-    if (String(agent?.id ?? '') !== String(this.sessionId ?? '')) return
-    if (typeof this.backlog === 'function' && this.backlog().inbox > 0) return
-    const task = this.#runSelfCompaction(agent)
-    this.selfCompactionTask = task
-    void task.finally(() => {
-      if (this.selfCompactionTask === task) this.selfCompactionTask = undefined
-    })
-  }
+  /** Create a fresh supervisor session in the current workspace root; implementation lives in SupervisorSessionService. */
+  async createSupervisorSession() { return await this.supervisorSessionService.createSupervisorSession() }
 
-  /** @param {any} agent */
-  async #runSelfCompaction(agent) {
-    const signal = this.abort?.signal ?? new AbortController().signal
-    try {
-      const access = this.#selfCompactionAccess(agent)
-      let execution
-      if (access.hasCommand && typeof access.commands?.execute === 'function') {
-        execution = await access.commands.execute(agent, '/compact', [], signal)
-      }
-      if (execution !== undefined) {
-        this.#settleSelfCompactionCommand(execution)
-        return
-      }
-      if (typeof access.compaction?.compactNow !== 'function') {
-        throw new Error('manual compaction service is unavailable for this supervisor session')
-      }
-      const result = await access.compaction.compactNow(agent, signal)
-      if (this.stopping) {
-        this.selfCompactionPending = false
-        this.#recordSelfCompaction('cancelled', {})
-        return
-      }
-      this.selfCompactionPending = false
-      if (result === null || result === undefined) {
-        this.#recordSelfCompaction('noop', { text: 'No compactable history yet.' })
-        return
-      }
-      this.#recordSelfCompaction('compacted', {
-        ...(Array.isArray(result.shadowedSeqs) ? { historyItems: result.shadowedSeqs.length } : {}),
-        ...(Number.isFinite(result.shadowedTokenCount) ? { shadowedTokens: result.shadowedTokenCount } : {}),
-        ...(result.summarySeq === undefined ? {} : { summarySeq: result.summarySeq }),
-        ...(result.compactionId === undefined ? {} : { compactionId: String(result.compactionId) }),
-      })
-    } catch (error) {
-      const message = String(error?.message ?? error)
-      const code = typeof error?.code === 'string' ? error.code : ''
-      const busy = code === 'busy' || /already has active work|active compaction/i.test(message)
-      if (busy && !this.stopping) {
-        this.#recordSelfCompaction('busy', { text: message })
-        this.log('info', 'self compaction deferred because the supervisor is busy or another compaction is active')
-        return
-      }
-      this.selfCompactionPending = false
-      const status = this.stopping || code === 'cancelled' ? 'cancelled' : 'failed'
-      this.#recordSelfCompaction(status, {
-        ...(message.length > 0 ? { text: clipUtf8(message, 800) } : {}),
-        ...(code.length > 0 ? { errorCode: code } : {}),
-      })
-      if (status === 'failed') this.log('warn', `self compaction failed: ${clipUtf8(message, 800)}`)
-    }
-  }
+  /** Adopt an already-created agent as the durable QQ target; implementation lives in SupervisorSessionService. */
+  async adoptSupervisorAgent(agent) { return await this.supervisorSessionService.adoptSupervisorAgent(agent) }
 
-  /** @param {any} execution */
-  #settleSelfCompactionCommand(execution) {
-    const commandId = execution?.commandId === undefined ? undefined : String(execution.commandId)
-    const result = execution?.result
-    const text = typeof result?.text === 'string' ? result.text : ''
-    if (this.stopping) {
-      this.selfCompactionPending = false
-      this.#recordSelfCompaction('cancelled', { text, ...(commandId === undefined ? {} : { commandId }) })
-      return
-    }
-    if (result?.kind === 'success') {
-      this.selfCompactionPending = false
-      const status = /^Compacted\b/.test(text)
-        ? 'compacted'
-        : /^No compactable history yet\.?$/.test(text)
-          ? 'noop'
-          : 'completed'
-      this.#recordSelfCompaction(status, {
-        ...(text.length > 0 ? { text } : {}),
-        ...(commandId === undefined ? {} : { commandId }),
-        ...(result.sourceEventSeq === undefined ? {} : { sourceEventSeq: result.sourceEventSeq }),
-      })
-      this.log('info', `self compaction ${status}: ${clipUtf8(text || 'completed', 240)}`)
-      return
-    }
-    if (/^Compaction is unavailable because/.test(text)) {
-      this.#recordSelfCompaction('busy', {
-        ...(text.length > 0 ? { text } : {}),
-        ...(commandId === undefined ? {} : { commandId }),
-      })
-      this.log('info', 'self compaction deferred because the supervisor is busy or another compaction is active')
-      return
-    }
-    this.selfCompactionPending = false
-    const status = /^Compaction cancelled\.?$/.test(text) ? 'cancelled' : 'failed'
-    this.#recordSelfCompaction(status, {
-      ...(text.length > 0 ? { text } : {}),
-      ...(commandId === undefined ? {} : { commandId }),
-    })
-    if (status === 'failed') this.log('warn', `self compaction failed: ${clipUtf8(text || 'unknown error', 800)}`)
-  }
+  /** Copy the previous supervisor history into a session at the current root; implementation lives in SupervisorSessionService. */
+  async forkSupervisorSession(sourceSessionId) { return await this.supervisorSessionService.forkSupervisorSession(sourceSessionId) }
 
-  #recordSelfCompaction(status, details) {
-    const at = Date.now()
-    this.lastSelfCompaction = {
-      at,
-      timeIso: formatLocalIso(at),
-      status,
-      ...details,
-    }
-  }
+  /** Archive superseded QQ supervisor sessions after a migration; implementation lives in SupervisorSessionService. */
+  async archiveSupersededSupervisorSessions(previousSessionId) { return await this.supervisorSessionService.archiveSupersededSupervisorSessions(previousSessionId) }
 
-  /** @param {any} session */
-  #sessionCompletionTitle(session) {
-    try {
-      const service = lookupService(this.ctx, 'sessionProjections')
-      const value = service?.getProjections?.(session, ['title'])?.values?.title
-      if (typeof value === 'string' && value.trim().length > 0) return value.trim()
-      if (value !== null && typeof value === 'object' && typeof value.title === 'string' && value.title.trim().length > 0) {
-        return value.title.trim()
-      }
-    } catch { /* the event log fallback still supplies the last title/turn facts */ }
-    return undefined
-  }
+  /** Detach our tools/sections from an agent; implementation lives in SupervisorSessionService. */
+  detachAgent(agent) { return this.supervisorSessionService.detachAgent(agent) }
 
-  /**
-   * Read just enough of the live Session log for a completion notice. The
-   * common case reads a short tail; only a missing turn/end or visible
-   * assistant text falls back to the full log (for older title/reply data).
-   * @param {any} agent
-   */
-  async collectSessionCompletion(agent) {
-    const session = agent?.session
-    if (session === undefined || session === null || typeof session.readEvents !== 'function') return undefined
-    const sessionId = String(agent.id ?? session.id ?? '')
-    if (sessionId.length === 0) return undefined
-    const title = this.#sessionCompletionTitle(session)
-    const endSeq = Number(session.seq)
-    const fromSeq = Number.isSafeInteger(endSeq) && endSeq > 400 ? endSeq - 400 : 0
-    let events = fromSeq > 0 ? await session.readEvents(fromSeq, endSeq) : await session.readEvents()
-    const options = {
-      sessionId,
-      title,
-      summaryMaxChars: this.config.sessionCompletionSummaryChars,
-    }
-    let completion = completionFromEvents(events, options)
-    if ((completion === undefined || completion.summary.length === 0) && fromSeq > 0) {
-      events = await session.readEvents()
-      completion = completionFromEvents(events, options)
-    }
-    return completion
-  }
+  /** agent/created bridge for start(); implementation lives in SupervisorSessionService. */
+  onAgentCreated(payload) { return this.supervisorSessionService.onAgentCreated(payload) }
+
+  /** agent/disposed bridge for start(); implementation lives in SupervisorSessionService. */
+  onAgentDisposed(payload) { return this.supervisorSessionService.onAgentDisposed(payload) }
+
+  /** Start a pending self-compaction once the supervisor is idle; implementation lives in SupervisorSessionService. */
+  maybeStartSelfCompaction(agent) { return this.supervisorSessionService.maybeStartSelfCompaction(agent) }
+
+  /** dsh_sessions compact bridge; implementation lives in SupervisorSessionService. */
+  requestSelfCompaction(sessionId) { return this.supervisorSessionService.requestSelfCompaction(sessionId) }
+
+  /** Completion-notice collection bridge; implementation lives in SupervisorSessionService. */
+  async collectSessionCompletion(agent) { return await this.supervisorSessionService.collectSessionCompletion(agent) }
+
+  /** Install the ordinary-session completion notifier; implementation lives in SupervisorSessionService. */
+  installSessionCompletionNotifications() { return this.supervisorSessionService.installSessionCompletionNotifications() }
 
   #scheduleHistoryBackfill() {
     if (this.config.historyBackfill !== true || this.stopping || this.historyStore === undefined) return
@@ -1117,394 +927,12 @@ export class QQSupervisorRuntime {
    * only a create({ workspaceId }) request or an explicit attachSession does.
    * attachSession validates the stored cwd and is idempotent.
    */
-  async #ensureWorkspaceMembership(sessionId) {
+  async ensureWorkspaceMembership(sessionId) {
     return await attachSessionToWorkspace(lookupService(this.ctx, 'workspaceRegistry'), {
       cwd: this.workspaceRoot,
       sessionId,
       log: message => this.log('warn', message),
     })
-  }
-
-  // -------------------------------------------------------------------------
-  // Supervisor session and per-agent tool attachment
-  // -------------------------------------------------------------------------
-
-  async #ensureSupervisor() {
-    const meta = this.domain.table('meta').get(META_KEY) ?? { ...DEFAULT_META }
-    let id = meta.supervisorSessionId
-    if (typeof id === 'string' && id.length > 0) {
-      this.sessionId = id
-      const found = await this.ctx.sessionController.resolveAgent(id)
-      if ('agent' in found) {
-        this.#attachAgent(found.agent)
-        this.sessionInitError = undefined
-        await this.#ensureWorkspaceMembership(id)
-        await this.#ensureToolVisibility(found.agent)
-        return found.agent
-      }
-      const code = found?.error?.code
-      if (code !== 'session/not-found') {
-        throw new Error(`cannot resolve supervisor session ${id}: ${code ?? found?.error?.message ?? 'unknown error'}`)
-      }
-      // A session may have been archived; try to bring it back before giving up.
-      const registry = lookupService(this.ctx, 'workspaceRegistry')
-      if (registry?.archivedSessionIds?.includes?.(id)) {
-        try {
-          await registry.unarchiveSession(id)
-          const retried = await this.ctx.sessionController.resolveAgent(id)
-          if ('agent' in retried) {
-            this.#attachAgent(retried.agent)
-            this.sessionInitError = undefined
-            await this.#ensureWorkspaceMembership(id)
-            await this.#ensureToolVisibility(retried.agent)
-            return retried.agent
-          }
-        } catch (error) {
-          this.log('warn', `could not unarchive supervisor session ${id}: ${String(error?.message ?? error)}`)
-        }
-      }
-      this.log('warn', `stored supervisor session ${id} no longer exists; creating a new one`)
-    }
-
-    return await this.#createSupervisorSession()
-  }
-
-  /**
-   * Create a fresh supervisor session in the current workspace root and make
-   * it the durable QQ target. DSH workspace membership is pinned to a
-   * session's immutable stored header cwd, so a workspace switch must create a
-   * session here rather than only calling workingDirectory.set on the old one.
-   */
-  async #createSupervisorSession() {
-    const newId = randomUUID()
-    const created = await this.ctx.sessionController.create({
-      sessionId: newId,
-      cwd: this.workspaceRoot,
-      agentPreset: 'qq-supervisor',
-    })
-    const actual = String(created?.sessionId ?? newId)
-    const found = await this.ctx.sessionController.resolveAgent(actual)
-    if (!('agent' in found)) {
-      throw new Error(`created supervisor session ${actual} but could not resolve it: ${found?.error?.code ?? 'unknown error'}`)
-    }
-    const agent = found.agent
-    return await this.#adoptSupervisorAgent(agent)
-  }
-
-  /**
-   * Make `agent` the durable QQ target after its header is already stored with
-   * the current workspace root. Shared by blank-session creation and the
-   * history-preserving fork used by a settings workspace move.
-   */
-  async #adoptSupervisorAgent(agent) {
-    const actual = String(agent.id)
-    await this.domain.table('meta').update(META_KEY, current => ({
-      ...current,
-      supervisorSessionId: actual,
-      createdAt: current?.createdAt ?? Date.now(),
-    }))
-    if (String(this.sessionId ?? '') !== actual) this.#resetQqTurnTracking()
-    this.sessionId = actual
-    this.#attachAgent(agent)
-    this.sessionInitError = undefined
-    const attached = await this.#ensureWorkspaceMembership(actual)
-    if (attached !== true && lookupService(this.ctx, 'workspaceRegistry') !== undefined) {
-      this.log('warn', `supervisor session ${actual} was created but could not be attached to workspace ${this.workspaceRoot}`)
-    }
-    await this.#ensureToolVisibility(agent)
-    await this.#applySupervisorDefaults(agent)
-    return agent
-  }
-
-  /**
-   * Copy the completed history of `sourceSessionId` into a new session whose
-   * immutable header cwd is the current workspace root. DSH exposes this cwd
-   * override on the underlying SessionData.fork API even though the Remote
-   * session.fork endpoint does not accept a cwd. The source session is left
-   * untouched as a backup in its original workspace.
-   *
-   * @param {string} sourceSessionId
-   */
-  async #forkSupervisorSession(sourceSessionId) {
-    const query = lookupService(this.ctx, 'sessionQuery')
-    if (query === undefined || typeof query.observeSession !== 'function') {
-      throw new Error('sessionQuery is unavailable; cannot copy the previous supervisor history')
-    }
-    const observation = await query.observeSession(sourceSessionId, { projectionMode: 'none' })
-    const release = () => {
-      try {
-        if (typeof Symbol.dispose === 'symbol' && typeof observation[Symbol.dispose] === 'function') return observation[Symbol.dispose]()
-        if (typeof observation.dispose === 'function') return observation.dispose()
-      } catch { /* ignore lease cleanup errors */ }
-    }
-    try {
-      const events = Array.isArray(observation.events) ? observation.events : []
-      let boundary
-      for (let index = events.length - 1; index >= 0; index -= 1) {
-        if (events[index]?.type === 'turn/end') {
-          boundary = Number(events[index].seq ?? index)
-          break
-        }
-      }
-      if (boundary === undefined || !Number.isSafeInteger(boundary) || boundary < 0) return undefined
-      const sourceHeader = observation.header ?? observation.data?.header
-      const presetId = typeof sourceHeader?.agentPreset === 'string' && sourceHeader.agentPreset.length > 0
-        ? sourceHeader.agentPreset
-        : 'qq-supervisor'
-      const childId = `session-${randomUUID()}`
-      const data = await observation.data.fork(childId, {
-        at: boundary,
-        meta: { cwd: this.workspaceRoot, agentPreset: presetId },
-      })
-      let agentOptions
-      const chosen = this.config.provider.length > 0 && this.config.model.length > 0
-        ? { provider: this.config.provider, model: this.config.model }
-        : lookupService(this.ctx, 'agentDefaultModel')?.currentSelection?.()
-      if (typeof chosen?.provider === 'string' && typeof chosen?.model === 'string' && chosen.provider.length > 0 && chosen.model.length > 0) {
-        agentOptions = {
-          provider: chosen.provider,
-          model: chosen.model,
-          ...(chosen.reasoningEffort === undefined ? {} : { reasoningEffort: chosen.reasoningEffort }),
-        }
-      }
-      let setup
-      const composer = lookupService(this.ctx, 'sessionController')?.agents
-      if (composer !== undefined && typeof composer.composeAgent === 'function') {
-        const composition = await composer.composeAgent(presetId)
-        setup = composition.setup
-      } else {
-        const presets = lookupService(this.ctx, 'agentPresets')
-        if (presets !== undefined && typeof presets.resolve === 'function' && typeof presets.mount === 'function') {
-          const resolved = await presets.resolve(presetId)
-          setup = async (agentCtx) => { await presets.mount(agentCtx, resolved.id) }
-        }
-      }
-      if (typeof this.ctx.agents?.createFromData !== 'function') {
-        throw new Error('agents.createFromData is unavailable; cannot activate the copied history')
-      }
-      const handle = await this.ctx.agents.createFromData(data, {
-        mode: 'create',
-        ...(agentOptions === undefined ? {} : { agentOptions }),
-        ...(setup === undefined ? {} : { setup }),
-      })
-      return await this.#adoptSupervisorAgent(handle.agent)
-    } finally {
-      try { await release() } catch { /* ignore */ }
-    }
-  }
-
-  /**
-   * Archive every other QQ supervisor session after a history-preserving
-   * migration. The new active session is excluded; existing archived ids are
-   * skipped; an individual archive failure is reported without rolling back
-   * the already-successful migration.
-   *
-   * @param {string | undefined} previousSessionId
-   */
-  async #archiveSupersededSupervisorSessions(previousSessionId) {
-    const registry = lookupService(this.ctx, 'workspaceRegistry')
-    if (registry === undefined || typeof registry.archiveSession !== 'function') return { archived: [], errors: [] }
-    const archivedIds = new Set(Array.isArray(registry.archivedSessionIds) ? registry.archivedSessionIds : [])
-    const candidates = new Set()
-    if (typeof previousSessionId === 'string' && previousSessionId.length > 0) candidates.add(previousSessionId)
-    const query = lookupService(this.ctx, 'sessionQuery')
-    if (query !== undefined && typeof query.listSessions === 'function') {
-      try {
-        const records = await query.listSessions()
-        for (const record of Array.isArray(records) ? records : []) {
-          const header = record?.header ?? record?.session ?? record
-          if (header?.agentPreset !== 'qq-supervisor') continue
-          const id = String(header?.id ?? record?.id ?? '')
-          if (id.length > 0) candidates.add(id)
-        }
-      } catch (error) {
-        this.log('warn', `could not list old QQ supervisor sessions for archiving: ${String(error?.message ?? error)}`)
-      }
-    }
-    candidates.delete(this.sessionId)
-    const archived = []
-    const errors = []
-    for (const id of candidates) {
-      if (archivedIds.has(id)) continue
-      try {
-        await registry.archiveSession(id, { stopActivity: true })
-        archived.push(id)
-        archivedIds.add(id)
-      } catch (error) {
-        errors.push({ sessionId: id, message: String(error?.message ?? error) })
-        this.log('warn', `could not archive old QQ supervisor session ${id}: ${String(error?.message ?? error)}`)
-      }
-    }
-    return { archived, errors }
-  }
-
-  /**
-   * Hot-reloading this bundle updates our tool definitions, but an existing
-   * Agent stays pinned to the preset revision it originally joined. That old
-   * revision's tool-registry allow-list does not know a newly added tool
-   * (qq_persona, qq_media, qq_cd, read_image, ...), so the tool is registered
-   * yet filtered out of what the supervisor can see. When that happens on an
-   * idle agent, rebind it to the current revision of the same preset and
-   * re-attach our sections/tools.
-   */
-  async #ensureToolVisibility(agent) {
-    const names = [...this.tools.map(tool => tool.name), ...SUPERVISOR_NATIVE_TOOL_NAMES]
-      .filter(name => name !== 'read_image' || lookupService(this.ctx, 'attachments') !== undefined)
-    const missing = () => {
-      try {
-        const visible = new Set(agent.ctx.tools.getAll(agent).map(tool => tool.name))
-        return names.filter(name => !visible.has(name))
-      } catch (error) {
-        this.log('warn', `could not inspect supervisor tools: ${String(error?.message ?? error)}`)
-        return []
-      }
-    }
-    if (missing().length === 0) return
-    if (agent.status === 'running') {
-      this.log('warn', 'supervisor preset is stale for new tools but a turn is running; they will appear after a restart')
-      return
-    }
-    const presets = lookupService(this.ctx, 'agentPresets')
-    if (!presets || typeof presets.recompose !== 'function') return
-    try {
-      const dispose = this.attachments.get(agent)
-      if (dispose !== undefined) {
-        try { dispose() } catch { /* ignore */ }
-        this.attachments.delete(agent)
-      }
-      await presets.recompose(agent.ctx, 'qq-supervisor')
-      this.#attachAgent(agent)
-      const still = missing()
-      if (still.length > 0) {
-        this.log('warn', `supervisor tools still hidden after preset rebind: ${still.join(', ')}`)
-      } else {
-        this.log('info', 'supervisor preset rebound to the current revision for its new tools')
-      }
-    } catch (error) {
-      this.log('warn', `could not rebind supervisor preset for new tools: ${String(error?.message ?? error)}`)
-    }
-  }
-
-  async #applySupervisorDefaults(agent) {
-    const presets = lookupService(this.ctx, 'permissionPresets')
-    if (presets && typeof presets.set === 'function') {
-      try {
-        const names = presets.names ?? (presets.catalog?.().options?.map?.(option => option.value) ?? [])
-        if (names.includes('danger-full-access')) {
-          presets.set(agent.session, 'danger-full-access')
-          this.log('info', 'supervisor session permission preset set to danger-full-access')
-        } else {
-          this.log('warn', 'danger-full-access permission preset is not available; plugin_manager may require approval')
-        }
-      } catch (error) {
-        this.log('warn', `could not set supervisor permission preset: ${String(error?.message ?? error)}`)
-      }
-    }
-    await this.#applyConfiguredModel(agent)
-    try {
-      await this.ctx.sessionController.rename({ sessionId: String(agent.id), title: 'QQ 总控' })
-    } catch (error) {
-      this.log('warn', `could not rename supervisor session: ${String(error?.message ?? error)}`)
-    }
-  }
-
-  /**
-   * Apply the optional manager model to a newly created/forked supervisor
-   * Session via agent.model.select(), which appends a session-local
-   * model/selection event. Existing sessions deliberately do not reapply this
-   * on plugin reload: the owner may have selected another model in the UI or
-   * via dsh_sessions, and reloads must not overwrite that choice. Unlike
-   * sessionController.selectModel this never changes the profile default.
-   * @param {any} agent
-   */
-  async #applyConfiguredModel(agent) {
-    if (this.config.provider.length === 0 || this.config.model.length === 0) return
-    const selected = { provider: this.config.provider, model: this.config.model }
-    try {
-      const llm = lookupService(this.ctx, 'llm')
-      if (typeof llm?.resolveCallConfig === 'function') await llm.resolveCallConfig(selected)
-      if (typeof agent.model?.select !== 'function') throw new Error('agent has no model selector')
-      agent.model.select(selected)
-    } catch (error) {
-      this.log('warn', `could not apply supervisor model ${selected.provider}/${selected.model}: ${String(error?.message ?? error)}`)
-    }
-  }
-
-  #onAgentCreated(payload) {
-    const agent = payload?.agent
-    if (agent === undefined) return
-    if (this.sessionId !== undefined && String(agent.id) === String(this.sessionId)) {
-      this.#attachAgent(agent)
-    }
-  }
-
-  #onAgentDisposed(payload) {
-    const agent = payload?.agent
-    if (agent === undefined) return
-    if (this.sessionId !== undefined && String(agent.id) === String(this.sessionId)) {
-      this.currentSupervisorStep = undefined
-      this.currentStepReasoning = undefined
-    }
-    this.#detachAgent(agent)
-  }
-
-  #detachAgent(agent) {
-    const dispose = this.attachments.get(agent)
-    if (dispose !== undefined) {
-      try { dispose() } catch { /* ignore */ }
-      this.attachments.delete(agent)
-    }
-  }
-
-  #attachAgent(agent) {
-    if (this.attachments.has(agent)) return
-    try {
-      const dispose = agent.ctx.effect(() => {
-        const offTools = []
-        for (const tool of this.tools) offTools.push(agent.ctx.tools.register(tool))
-        // DSH's harness:identity is fixed at -1000. Register the supervisor
-        // persona at -2000 so it opens the system prompt; do not change DSH's
-        // own identity section. Section selection is by name (nearest agent
-        // scope wins), independent of order, so our same-name registration
-        // still overrides the preset's static deployment persona fallback.
-        const offPersona = agent.ctx.systemPrompt.section({
-          name: 'deployment:persona-prefix',
-          order: QQ_PERSONA_PREFIX_ORDER,
-          text: () => this.personaPromptText(),
-          // Prompt text is user-editable (and memory content can contain
-          // braces); do not run DSH's {{variable}} template interpolation.
-          interpolate: false,
-          retirement: 'QQ 总控插件已停用，之前的人格提示词不再适用。',
-        })
-        const offPrompt = agent.ctx.systemPrompt.section({
-          name: 'qq-supervisor:operating',
-          order: QQ_OPERATING_PROMPT_ORDER,
-          text: () => buildPromptText(this),
-          interpolate: false,
-          retirement: 'QQ 总控插件已停用，其操作规则和总控工具不再适用。',
-        })
-        const offCuaPrompt = typeof agent.ctx.on === 'function'
-          ? subscribe(agent.ctx, DSH_EVENTS.systemPromptAssemble, async (_assembly, context, next) => {
-            const assembly = await next()
-            return slimSupervisorPromptAssembly(assembly, context, agent)
-          }, { prepend: true })
-          : undefined
-        const offToolSurface = installSupervisorToolSurfaceOverlay(agent.ctx.tools, agent)
-        return () => {
-          try { offCuaPrompt?.() } catch { /* ignore */ }
-          try { offToolSurface?.() } catch { /* ignore */ }
-          try { offPersona?.() } catch { /* ignore */ }
-          try { offPrompt?.() } catch { /* ignore */ }
-          for (const off of offTools.reverse()) {
-            try { off?.() } catch { /* ignore */ }
-          }
-        }
-      }, 'qq-supervisor:agent')
-      this.attachments.set(agent, dispose)
-      this.log('info', `attached management tools to supervisor agent ${String(agent.id)}`)
-    } catch (error) {
-      this.log('error', `could not attach tools to supervisor agent: ${String(error?.message ?? error)}`)
-    }
   }
 
   // -------------------------------------------------------------------------
@@ -1869,7 +1297,7 @@ export class QQSupervisorRuntime {
       }
       if (this.sessionInitError !== undefined || this.sessionId === undefined) {
         try {
-          await this.#ensureSupervisor()
+          await this.ensureSupervisor()
         } catch (error) {
           this.log('warn', `supervisor session not ready: ${String(error?.message ?? error)}`)
           this.#schedulePumpRetry()
@@ -2866,16 +2294,16 @@ export class QQSupervisorRuntime {
     let newAgent
     if (typeof previousSessionId === 'string' && previousSessionId.length > 0) {
       try {
-        newAgent = await this.#forkSupervisorSession(previousSessionId)
+        newAgent = await this.forkSupervisorSession(previousSessionId)
         historyCopied = newAgent !== undefined
       } catch (error) {
         this.log('warn', `could not copy supervisor history from ${previousSessionId}: ${String(error?.message ?? error)}`)
       }
     }
-    if (newAgent === undefined) newAgent = await this.#createSupervisorSession()
-    if (oldAgent !== undefined) this.#detachAgent(oldAgent)
+    if (newAgent === undefined) newAgent = await this.createSupervisorSession()
+    if (oldAgent !== undefined) this.detachAgent(oldAgent)
     const archive = historyCopied
-      ? await this.#archiveSupersededSupervisorSessions(previousSessionId)
+      ? await this.archiveSupersededSupervisorSessions(previousSessionId)
       : { archived: [], errors: [] }
     return {
       cwd: nextRoot,
