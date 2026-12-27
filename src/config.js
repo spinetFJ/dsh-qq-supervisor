@@ -1,0 +1,508 @@
+/**
+ * Plugin configuration schema and runtime defaults. Everything tunable lives
+ * here rather than in module constants; the QQ bridge is meant to be adapted
+ * without editing code.
+ */
+
+import os from 'node:os'
+import path from 'node:path'
+import z from '@deepseek-ai/schemastery'
+import { PERSONA_PRESET_IDS, PERSONA_PROMPT_FIELDS, presetTextById } from './personas.js'
+import { DEFAULT_MEMORY_PROMPT, DEFAULT_OPERATING_PROMPT } from './prompt.js'
+import { MEDIA_LIMITS_DEFAULT } from './media.js'
+import { QQ_STYLE_MAX_CHARS, QQ_STYLE_MAX_CONSECUTIVE_TEXT } from './qq-style-gate.js'
+
+const PERSONA_SETTING_VALUES = [...PERSONA_PRESET_IDS, 'custom']
+
+export const DEFAULT_CONFIG = {
+  transport: 'server',
+  listenHost: '127.0.0.1',
+  listenPort: 6199,
+  listenPath: '/ws',
+  wsUrl: '',
+  tokenEnv: 'QQ_ONEBOT_TOKEN',
+  token: '',
+  expectedSelfId: '',
+  cwd: '',
+  memoryFile: 'MEMORY.md',
+  slangFile: '群梗摘录.md',
+  personaFile: 'PERSONA.md',
+  personaPreset: 'default',
+  personaPrompt: '',
+  personaDefaultPrompt: presetTextById('default'),
+  personaWhaleTsunderePrompt: presetTextById('whale-tsundere'),
+  personaWhaleLivePrompt: presetTextById('whale-live'),
+  personaWhaleMusumePrompt: presetTextById('whale-musume'),
+  operatingPrompt: DEFAULT_OPERATING_PROMPT,
+  memoryPrompt: DEFAULT_MEMORY_PROMPT,
+  provider: '',
+  model: '',
+  digestIntervalMs: 300_000,
+  digestAfterSendIntervalMs: 60_000,
+  digestMaxBytes: 60_000,
+  pokeDebounceMs: 3_000,
+  reactionSyncEnabled: true,
+  fileSendMaxBytes: 100 * 1024 * 1024,
+  fileSendTimeoutMs: 120_000,
+  autoAcceptGroupInvites: true,
+  remindMissingSend: true,
+  localDocsDir: '资料',
+  localDocsFiles: ['群梗摘录.md'],
+  maxMessageChars: 1_800,
+  styleGateEnabled: false,
+  styleMaxChars: QQ_STYLE_MAX_CHARS,
+  styleMaxConsecutiveText: QQ_STYLE_MAX_CONSECUTIVE_TEXT,
+  memoryPromptMaxBytes: 8_192,
+  memoryMaxBytes: 262_144,
+  memoryEmbeddingModelDir: 'E:/models/qq-memory-embedding',
+  sendRecallTimeoutMs: 30_000,
+  sendRecallMemoryReasoningMinSimilarity: 0.67,
+  sendRecallMemoryTextMinSimilarity: 0.66,
+  sendRecallSlangReasoningMinSimilarity: 0.66,
+  sendRecallSlangTextMinSimilarity: 0.60,
+  autoMemoryRecallEnabled: true,
+  autoMemoryRecallTopK: 3,
+  autoMemoryRecallMinSimilarity: 0.55,
+  autoMemoryRecallMinScore: 0.5,
+  autoMemoryRecallMaxChars: 1_600,
+  autoMemoryRecallTimeoutMs: 3_000,
+  autoMemoryRecallSlangEnabled: true,
+  autoMemoryRecallSlangTopK: 1,
+  autoMemoryRecallSlangMinSimilarity: 0.45,
+  autoMemoryRecallSlangMinScore: 0.5,
+  historySemanticEnabled: true,
+  autoHistoryRecallEnabled: true,
+  autoHistoryRecallTopK: 2,
+  autoHistoryRecallMinSimilarity: 0.58,
+  autoHistoryRecallMinScore: 0.55,
+  autoHistoryRecallMaxChars: 1_600,
+  personaPromptMaxBytes: 8_192,
+  personaMaxBytes: 65_536,
+  mediaDir: '.qq-media',
+  mediaDownload: true,
+  mediaDownloadAmbient: false,
+  mediaMaxBytes: MEDIA_LIMITS_DEFAULT.maxBytes,
+  mediaTimeoutMs: MEDIA_LIMITS_DEFAULT.timeoutMs,
+  stickerDir: '.qq-stickers',
+  stickerMaxBytes: 8 * 1024 * 1024,
+  stickerMaxCount: 200,
+  stickerEmbeddingEnabled: true,
+  stickerEmbeddingModelDir: 'E:/models/qq-sticker-qwen3vl',
+  stickerEmbeddingPython: 'E:/models/qq-sticker-vl/venv/Scripts/python.exe',
+  stickerEmbeddingIndexFile: 'E:/models/qq-sticker-vl/sticker-index.json',
+  memeGalleryEnabled: true,
+  memeGalleryDir: 'E:/models/qq-meme-gallery',
+  memeGalleryCaptureAmbient: true,
+  autoMemeRecallEnabled: true,
+  autoMemeRecallTopK: 2,
+  autoMemeRecallMaxChars: 1_600,
+  autoMemeRecallTimeoutMs: 15_000,
+  autoMemeRecallImageMinScore: 0.78,
+  autoMemeRecallTextMinScore: 0.50,
+  historyMaxMessages: 200,
+  historyFile: '',
+  historyBackfill: true,
+  sessionCompletionNotify: true,
+  sessionCompletionQuietMs: 10_000,
+  sessionCompletionSummaryChars: 600,
+  actionTimeoutMs: 15_000,
+  heartbeatIntervalMs: 30_000,
+  heartbeatTimeoutMs: 90_000,
+  reconnectMinMs: 1_000,
+  reconnectMaxMs: 30_000,
+  allowUsers: [],
+  allowGroups: [],
+  denyUsers: [],
+  denyGroups: [],
+}
+
+export const Config = z.object({
+  transport: z.string().default(DEFAULT_CONFIG.transport)
+    .description('OneBot WebSocket direction: "server" accepts NapCat reverse WS connections, "client" dials wsUrl.'),
+  listenHost: z.string().default(DEFAULT_CONFIG.listenHost).description('Bind host in server (reverse WS) mode.'),
+  listenPort: z.number().step(1).min(1).max(65535).default(DEFAULT_CONFIG.listenPort)
+    .description('Bind port in server (reverse WS) mode.'),
+  listenPath: z.string().default(DEFAULT_CONFIG.listenPath).description('WebSocket path in server (reverse WS) mode.'),
+  wsUrl: z.string().default(DEFAULT_CONFIG.wsUrl).description('Forward WebSocket URL in client mode.'),
+  tokenEnv: z.string().default(DEFAULT_CONFIG.tokenEnv)
+    .description('Environment variable holding the OneBot access token; empty or unset disables token checking.'),
+  token: z.string().default(DEFAULT_CONFIG.token).description('Optional literal OneBot token; environment variable is preferred.'),
+  expectedSelfId: z.string().default(DEFAULT_CONFIG.expectedSelfId)
+    .description('Expected logged-in QQ number; empty accepts whatever get_login_info returns.'),
+  cwd: z.string().default(DEFAULT_CONFIG.cwd)
+    .description('Supervisor workspace and MEMORY.md directory; empty uses ~/Q-dsh-workspace.'),
+  memoryFile: z.string().default(DEFAULT_CONFIG.memoryFile).description('Long-term memory file name inside cwd.'),
+  slangFile: z.string().default(DEFAULT_CONFIG.slangFile)
+    .description('Separate group-slang Markdown table file (relative to the supervisor workspace, or absolute). Tables whose header includes 词条 and 含义 are indexed one row per chunk; blank disables the slang source.'),
+  personaFile: z.string().default(DEFAULT_CONFIG.personaFile)
+    .description('Mirror/preview file name inside cwd; settings are the source of truth for the live persona.'),
+  personaPreset: z.union(PERSONA_SETTING_VALUES).default(DEFAULT_CONFIG.personaPreset).volatile()
+    .description('Live persona preset: a built-in whale-girl preset id, "default", or "custom" to use personaPrompt. Editable in the plugin settings.'),
+  personaPrompt: z.string().default(DEFAULT_CONFIG.personaPrompt).volatile()
+    .description('Live custom persona prompt, used when personaPreset is "custom". Editable in the plugin settings.'),
+  personaDefaultPrompt: z.string().default(DEFAULT_CONFIG.personaDefaultPrompt).volatile()
+    .description('Live text of the "default" persona preset. Editable in the plugin settings.'),
+  personaWhaleTsunderePrompt: z.string().default(DEFAULT_CONFIG.personaWhaleTsunderePrompt).volatile()
+    .description('Live text of the "whale-tsundere" persona preset. Editable in the plugin settings.'),
+  personaWhaleLivePrompt: z.string().default(DEFAULT_CONFIG.personaWhaleLivePrompt).volatile()
+    .description('Live text of the "whale-live" persona preset. Editable in the plugin settings.'),
+  personaWhaleMusumePrompt: z.string().default(DEFAULT_CONFIG.personaWhaleMusumePrompt).volatile()
+    .description('Live text of the "whale-musume" persona preset. Editable in the plugin settings.'),
+  operatingPrompt: z.string().default(DEFAULT_CONFIG.operatingPrompt).volatile()
+    .description('Live supervisor operating prompt, rendered after the persona. Editable in the plugin settings; blank falls back to the built-in default.'),
+  memoryPrompt: z.string().default(DEFAULT_CONFIG.memoryPrompt).volatile()
+    .description('Live memory-section template appended to the operating prompt. {{memory}} marks where MEMORY.md goes; blank disables the section.'),
+  provider: z.string().default(DEFAULT_CONFIG.provider).description('Optional model provider for a freshly created or fork-migrated supervisor session. Existing supervisor sessions keep their current model across plugin reloads.'),
+  model: z.string().default(DEFAULT_CONFIG.model).description('Optional model id for a freshly created or fork-migrated supervisor session. Existing supervisor sessions keep their current model across plugin reloads.'),
+  digestIntervalMs: z.number().step(1).min(1_000).max(86_400_000).default(DEFAULT_CONFIG.digestIntervalMs)
+    .description('How often buffered non-@ group messages are delivered as one digest.'),
+  digestAfterSendIntervalMs: z.number().step(1).min(1_000).max(86_400_000).default(DEFAULT_CONFIG.digestAfterSendIntervalMs)
+    .description('When a QQ send succeeds, bring the next buffered group digest forward to this interval. Only a shorter interval than digestIntervalMs has an effect; after that round the normal interval resumes unless another send succeeds.'),
+  digestMaxBytes: z.number().step(1).min(512).max(1_048_576).default(DEFAULT_CONFIG.digestMaxBytes)
+    .description('Maximum UTF-8 bytes of one digest envelope; the rest waits for the next tick.'),
+  pokeDebounceMs: z.number().step(1).min(0).max(60_000).default(DEFAULT_CONFIG.pokeDebounceMs)
+    .description('Coalesce repeated pokes from the same sender in the same chat within this window; 0 disables only the in-memory debounce (stable message-id deduplication remains).'),
+  reactionSyncEnabled: z.boolean().default(DEFAULT_CONFIG.reactionSyncEnabled)
+    .description('On each addressed wake, refresh reactions for up to three recent messages (the first wake per chat checks up to ten; a replied-to message may add one) through get_msg; group reaction notices are still processed. Bounded local OneBot calls per wake, never a periodic scan.'),
+  fileSendMaxBytes: z.number().step(1).min(1_024).max(2_147_483_648).default(DEFAULT_CONFIG.fileSendMaxBytes)
+    .description('Maximum size of a local file accepted by qq_chat send_file.'),
+  fileSendTimeoutMs: z.number().step(1).min(5_000).max(1_800_000).default(DEFAULT_CONFIG.fileSendTimeoutMs)
+    .description('Timeout for qq_chat send_file upload RPCs. Uploads can take much longer than ordinary text messages.'),
+  autoAcceptGroupInvites: z.boolean().default(DEFAULT_CONFIG.autoAcceptGroupInvites)
+    .description('When the owner forwards a qun.invite card in a private chat or an owner-only @ message, automatically accept it with set_group_add_request. Explicit owner-only qq_chat accept_group_invite remains available when disabled.'),
+  remindMissingSend: z.boolean().default(DEFAULT_CONFIG.remindMissingSend).volatile()
+    .description('After a plugin-delivered QQ supervisor turn ends normally without any confirmed QQ send (qq_chat send/send_file/send_poke), queue at most one short system reminder prompt asking whether a QQ reply should be sent. The reminder turn never triggers another reminder. Does not affect other sessions or scheduled prompts. Volatile; can be switched off live in the QQ supervisor settings page.'),
+  localDocsDir: z.string().default(DEFAULT_CONFIG.localDocsDir)
+    .description('Directory (relative to the supervisor workspace, or absolute) indexed on demand by qq_local_docs. Markdown/text files are scanned; nothing here is injected into prompts.'),
+  localDocsFiles: z.array(z.string()).default(DEFAULT_CONFIG.localDocsFiles)
+    .description('Extra individual files (relative to the supervisor workspace, or absolute) indexed on demand alongside localDocsDir. The default includes 群梗摘录.md in place.'),
+  maxMessageChars: z.number().step(1).min(100).max(10_000).default(DEFAULT_CONFIG.maxMessageChars)
+    .description('Maximum code points per outgoing QQ message part.'),
+  styleGateEnabled: z.boolean().default(DEFAULT_CONFIG.styleGateEnabled).volatile()
+    .description('QQ style hard gate (STYLE_TOO_LONG / STYLE_TOO_MANY). Default false: text length and consecutive-text limits are off, and allow_long is a compatibility no-op. Set true only to restore the optional limit gate. Volatile.'),
+  styleMaxChars: z.number().step(1).min(20).max(200).default(DEFAULT_CONFIG.styleMaxChars).volatile()
+    .description('Maximum counted characters per ordinary QQ text after exempting URLs and explicit file paths. Default 40; values are clamped to 20-200. Volatile: applies without reload.'),
+  styleMaxConsecutiveText: z.number().step(1).min(1).max(10).default(DEFAULT_CONFIG.styleMaxConsecutiveText).volatile()
+    .description('Maximum consecutive text sends in one QQ chat before STYLE_TOO_MANY. Default 3; values are clamped to 1-10. Pure stickers, send_file and allow_long do not waive it. Volatile: applies without reload.'),
+  memoryPromptMaxBytes: z.number().step(1).min(256).max(262_144).default(DEFAULT_CONFIG.memoryPromptMaxBytes)
+    .description('Maximum MEMORY.md bytes included in the supervisor prompt.'),
+  memoryMaxBytes: z.number().step(1).min(1_024).max(4_194_304).default(DEFAULT_CONFIG.memoryMaxBytes).volatile()
+    .description('Maximum size in bytes of MEMORY.md accepted by memory tools and workspace edits. Volatile: settings changes apply without reload. This does not control the system-prompt memory section (memoryPromptMaxBytes/memoryPrompt) or automatic recall budgets.'),
+  memoryEmbeddingModelDir: z.string().default(DEFAULT_CONFIG.memoryEmbeddingModelDir)
+    .description('Local directory of the quantized ONNX embedding model shared by qq_memory semantic search and the chat-archive semantic index. Must already exist with config.json, tokenizer.json and onnx/model_quantized.onnx; nothing is downloaded at runtime and no cloud embedding is used. Relative paths resolve inside the supervisor workspace. The Transformers.js cache is placed at <parent>/cache/huggingface/transformers.'),
+  sendRecallTimeoutMs: z.number().step(100).min(200).max(120_000).default(DEFAULT_CONFIG.sendRecallTimeoutMs)
+    .description('Total wait budget for one pre-send thought-side memory recall (default 30000 ms; enough to wait through the shared sticker/VL model prewarm on the RTX 5060). Timeout/failure still fail open and let the original send through. Requires a plugin reload.'),
+  sendRecallMemoryReasoningMinSimilarity: z.number().min(0).max(1).default(DEFAULT_CONFIG.sendRecallMemoryReasoningMinSimilarity)
+    .description('VL cosine threshold for MEMORY.md hits when the query comes from step reasoning (default 0.67, calibrated on the Qwen3-VL-Embedding-2B text side). Exact slang terms are still exempt. Requires a plugin reload.'),
+  sendRecallMemoryTextMinSimilarity: z.number().min(0).max(1).default(DEFAULT_CONFIG.sendRecallMemoryTextMinSimilarity)
+    .description('VL cosine threshold for MEMORY.md hits when reasoning is unavailable and the outgoing text is queried (default 0.66). Requires a plugin reload.'),
+  sendRecallSlangReasoningMinSimilarity: z.number().min(0).max(1).default(DEFAULT_CONFIG.sendRecallSlangReasoningMinSimilarity)
+    .description('VL cosine threshold for group-slang hits on the reasoning path (default 0.66; complete exact terms/aliases still pass without a threshold). Requires a plugin reload.'),
+  sendRecallSlangTextMinSimilarity: z.number().min(0).max(1).default(DEFAULT_CONFIG.sendRecallSlangTextMinSimilarity)
+    .description('VL cosine threshold for group-slang hits on the outgoing-text fallback (default 0.60; exact terms/aliases still pass). Requires a plugin reload.'),
+  autoMemoryRecallEnabled: z.boolean().default(DEFAULT_CONFIG.autoMemoryRecallEnabled).volatile()
+    .description('Automatically recall high-confidence local memory snippets into each normal QQ wake (immediate private/group-addressed messages and group digests). No recall is attempted for reminders, approvals, completion notices or tool turns. No hits means nothing is injected. Volatile; local-only and independent of manual qq_memory search.'),
+  autoMemoryRecallTopK: z.number().step(1).min(1).max(5).default(DEFAULT_CONFIG.autoMemoryRecallTopK)
+    .description('Maximum automatic-recall hits injected per normal QQ wake (default 3; separate from manual qq_memory search top_k).'),
+  autoMemoryRecallMinSimilarity: z.number().min(0.45).max(0.95).default(DEFAULT_CONFIG.autoMemoryRecallMinSimilarity)
+    .description('Automatic recall semantic cosine floor. Must pass together with autoMemoryRecallMinScore; raise for stricter automatic injection, lower for more recall. Manual search default is separate (0.45).'),
+  autoMemoryRecallMinScore: z.number().min(0.3).max(0.95).default(DEFAULT_CONFIG.autoMemoryRecallMinScore)
+    .description('Automatic recall hybrid-score floor (0.85*semantic + 0.15*keyword) for injection. Both this and autoMemoryRecallMinSimilarity must pass.'),
+  autoMemoryRecallMaxChars: z.number().step(1).min(400).max(4_000).default(DEFAULT_CONFIG.autoMemoryRecallMaxChars)
+    .description('Total Unicode-character budget for the complete auto-recall block per wake, including marker/notes/metadata. Hits that do not fit are omitted; memory snippet text is never truncated.'),
+  autoMemoryRecallTimeoutMs: z.number().step(50).min(500).max(15_000).default(DEFAULT_CONFIG.autoMemoryRecallTimeoutMs)
+    .description('Maximum time a normal QQ wake waits for automatic recall before the prompt is sent without it. Timeouts/unavailable models fail open and are logged; nothing blocks the reply.'),
+  autoMemoryRecallSlangEnabled: z.boolean().default(DEFAULT_CONFIG.autoMemoryRecallSlangEnabled).volatile()
+    .description('Allow the separate group-slang source to join automatic recall. MEMORY.md recall is unaffected when this is off or the slang source fails.'),
+  autoMemoryRecallSlangTopK: z.number().step(1).min(1).max(2).default(DEFAULT_CONFIG.autoMemoryRecallSlangTopK)
+    .description('Preferred automatic-recall slots reserved for qualified slang hits (default 1, max 2). The total topK is unchanged and a valid slang hit is placed before memory hits.'),
+  autoMemoryRecallSlangMinSimilarity: z.number().min(0.35).max(0.95).default(DEFAULT_CONFIG.autoMemoryRecallSlangMinSimilarity)
+    .description('Slang-only automatic-recall semantic cosine floor. Default 0.45 is lower than MEMORY.md but not a blanket large reduction; exact-term lexical boost still has to pass the hybrid score gate.'),
+  autoMemoryRecallSlangMinScore: z.number().min(0.3).max(0.95).default(DEFAULT_CONFIG.autoMemoryRecallSlangMinScore)
+    .description('Slang-only automatic-recall hybrid-score floor (0.65*semantic + 0.35*lexical, exact term/alias earns full lexical) together with the slang semantic floor.'),
+  historySemanticEnabled: z.boolean().default(DEFAULT_CONFIG.historySemanticEnabled)
+    .description('Build a separate local BGE semantic index over the full QQ history archive (all archived private/group and supervisor-sent messages). Existing rows are backfilled in the background; new archive inserts are encoded incrementally. The source archive and the MEMORY/slang indexes are not rewritten.'),
+  autoHistoryRecallEnabled: z.boolean().default(DEFAULT_CONFIG.autoHistoryRecallEnabled).volatile()
+    .description('Automatically recall high-confidence old chat-archive messages into each normal QQ wake (immediate owner/group-addressed messages and group digests). No recall for reminders, approvals, completion notices or tool turns. Volatile; independent of automatic memory recall.'),
+  autoHistoryRecallTopK: z.number().step(1).min(1).max(5).default(DEFAULT_CONFIG.autoHistoryRecallTopK)
+    .description('Maximum chat-archive hits injected per normal QQ wake (default 2).'),
+  autoHistoryRecallMinSimilarity: z.number().min(0.45).max(0.95).default(DEFAULT_CONFIG.autoHistoryRecallMinSimilarity)
+    .description('Automatic history recall semantic cosine floor. Must pass together with autoHistoryRecallMinScore.'),
+  autoHistoryRecallMinScore: z.number().min(0.3).max(0.95).default(DEFAULT_CONFIG.autoHistoryRecallMinScore)
+    .description('Automatic history recall hybrid-score floor (0.85*semantic + 0.15*keyword) for injection. Both this and autoHistoryRecallMinSimilarity must pass.'),
+  autoHistoryRecallMaxChars: z.number().step(1).min(400).max(4_000).default(DEFAULT_CONFIG.autoHistoryRecallMaxChars)
+    .description('Total Unicode-character budget for the separate auto history-recall block per wake, including marker/notes/metadata. Long hit text is clipped; hits that do not fit are omitted.'),
+  personaPromptMaxBytes: z.number().step(1).min(256).max(262_144).default(DEFAULT_CONFIG.personaPromptMaxBytes)
+    .description('Maximum effective persona bytes rendered as the supervisor persona prefix.'),
+  personaMaxBytes: z.number().step(1).min(1_024).max(4_194_304).default(DEFAULT_CONFIG.personaMaxBytes)
+    .description('Maximum effective persona size accepted by qq_persona edits and the mirror file.'),
+  mediaDir: z.string().default(DEFAULT_CONFIG.mediaDir)
+    .description('Directory for downloaded QQ images and files, relative to cwd unless absolute.'),
+  mediaDownload: z.boolean().default(DEFAULT_CONFIG.mediaDownload)
+    .description('Enable downloading QQ image/file attachments (addressed messages are downloaded automatically).'),
+  mediaDownloadAmbient: z.boolean().default(DEFAULT_CONFIG.mediaDownloadAmbient)
+    .description('Also pre-download attachments in un-addressed group messages; false keeps them pending for qq_media.'),
+  mediaMaxBytes: z.number().step(1).min(1_024).max(536_870_912).default(DEFAULT_CONFIG.mediaMaxBytes)
+    .description('Maximum bytes accepted for one downloaded QQ attachment.'),
+  mediaTimeoutMs: z.number().step(1).min(1_000).max(300_000).default(DEFAULT_CONFIG.mediaTimeoutMs)
+    .description('Timeout in milliseconds for one QQ attachment download.'),
+  stickerDir: z.string().default(DEFAULT_CONFIG.stickerDir).volatile()
+    .description('Sticker cache directory, relative to the supervisor workspace unless absolute. Editable in the plugin settings; changing it moves existing stickers.'),
+  stickerMaxBytes: z.number().step(1).min(1_024).max(134_217_728).default(DEFAULT_CONFIG.stickerMaxBytes)
+    .description('Maximum bytes for one sticker in the cache and one sticker send.'),
+  stickerMaxCount: z.number().step(1).min(1).max(10_000).default(DEFAULT_CONFIG.stickerMaxCount)
+    .description('Maximum number of stickers kept in the cache.'),
+  stickerEmbeddingEnabled: z.boolean().default(DEFAULT_CONFIG.stickerEmbeddingEnabled)
+    .description('Enable the shared local multimodal Qwen worker: qq_sticker search, send recall, meme gallery indexing/recall and startup prewarm. Default true. Set false to avoid starting the Python/model worker and indexes entirely; qq_sticker list/save/remove and QQ sending are unchanged, automatic recall is silently skipped.'),
+  stickerEmbeddingModelDir: z.string().default(DEFAULT_CONFIG.stickerEmbeddingModelDir)
+    .description('Local Qwen3-VL-Embedding-2B model directory used only by qq_sticker search. It must contain the complete local checkpoint; the worker is offline and never downloads models. Relative paths resolve inside the supervisor workspace. Default is on the E drive, not under the DSH home.'),
+  stickerEmbeddingPython: z.string().default(DEFAULT_CONFIG.stickerEmbeddingPython)
+    .description('Python interpreter for the local sticker embedding worker. The interpreter/venv, PyTorch/CUDA and model live outside DSH; qq_sticker list/save/remove still work if this path is unavailable. Relative paths resolve inside the supervisor workspace.'),
+  stickerEmbeddingIndexFile: z.string().default(DEFAULT_CONFIG.stickerEmbeddingIndexFile)
+    .description('JSON vector cache for qq_sticker search. Default is E:/models/qq-sticker-vl/sticker-index.json so model/cache files stay off the C drive. Missing vectors are rebuilt from the current sticker directory on the next search; list/save/remove never depend on it.'),
+  memeGalleryEnabled: z.boolean().default(DEFAULT_CONFIG.memeGalleryEnabled)
+    .description('Capture QQ image messages into the independent meme gallery and enable image/text meme recall and the qq_meme tool. Default true. Requires stickerEmbeddingEnabled and mediaDownload; never reuses the sticker cache or sticker index.'),
+  memeGalleryDir: z.string().default(DEFAULT_CONFIG.memeGalleryDir)
+    .description('Independent meme gallery root: images/ plus gallery.json metadata and meme-vector-index.json vectors. Default E:/models/qq-meme-gallery keeps photos, metadata and indexes off C. Relative paths resolve inside the supervisor workspace. Requires plugin reload.'),
+  memeGalleryCaptureAmbient: z.boolean().default(DEFAULT_CONFIG.memeGalleryCaptureAmbient)
+    .description('Also download/index image messages from un-addressed group messages into the gallery. Only images are downloaded for this hook; mediaDownloadAmbient and qq_media behavior are unchanged. Failure only logs a warning.'),
+  autoMemeRecallEnabled: z.boolean().default(DEFAULT_CONFIG.autoMemeRecallEnabled)
+    .description('Automatically recall previously seen meme images from the current chat on an addressed QQ wakeup, using image/image and text/image similarity. The block is reference-only; no image is ever sent automatically. Disabled or failed searches are silent.'),
+  autoMemeRecallTopK: z.number().step(1).min(1).max(5).default(DEFAULT_CONFIG.autoMemeRecallTopK)
+    .description('Maximum distinct meme images injected by automatic meme recall (1-5).'),
+  autoMemeRecallMaxChars: z.number().step(1).min(400).max(4_000).default(DEFAULT_CONFIG.autoMemeRecallMaxChars)
+    .description('Total character budget for the automatic meme-recall block; hits that do not fit are skipped.'),
+  autoMemeRecallTimeoutMs: z.number().step(100).min(200).max(60_000).default(DEFAULT_CONFIG.autoMemeRecallTimeoutMs)
+    .description('Wait budget for automatic meme recall (default 15000 ms, enough for shared-worker startup/prewarm). Timeout/failure only logs and lets the normal prompt through.'),
+  autoMemeRecallImageMinScore: z.number().min(0).max(1).default(DEFAULT_CONFIG.autoMemeRecallImageMinScore)
+    .description('Minimum ranking score for automatic meme recall on a received image (image cosine; default 0.78, tune from observed matched/unmatched pairs).'),
+  autoMemeRecallTextMinScore: z.number().min(0).max(1).default(DEFAULT_CONFIG.autoMemeRecallTextMinScore)
+    .description('Minimum ranking score for automatic meme recall from message text (text-image cosine plus a small attachment-name match bonus; default 0.50).'),
+  historyMaxMessages: z.number().step(1).min(10).max(10_000).default(DEFAULT_CONFIG.historyMaxMessages)
+    .description('Per-chat QQ message ledger size used by qq_chat history.'),
+  historyFile: z.string().default(DEFAULT_CONFIG.historyFile)
+    .description('SQLite archive for accepted inbound QQ messages and successfully sent supervisor messages (isSelf=true). Empty uses <DSH_HOME>/qq-supervisor/history.sqlite; relative paths resolve inside DSH_HOME so workspace changes keep the archive.'),
+  historyBackfill: z.boolean().default(DEFAULT_CONFIG.historyBackfill)
+    .description('After OneBot connects, try a bounded background backfill of recent server-cached history for known chats. Failures never affect live persistence.'),
+  sessionCompletionNotify: z.boolean().default(DEFAULT_CONFIG.sessionCompletionNotify)
+    .description('Wake the supervisor when an ordinary DSH session becomes idle after finishing work. Excludes the supervisor itself and all subagent sessions.'),
+  sessionCompletionQuietMs: z.number().step(1).min(1_000).max(600_000).default(DEFAULT_CONFIG.sessionCompletionQuietMs)
+    .description('Coalescing window for ordinary-session idle notifications. Completions in one window are batched into one wakeup.'),
+  sessionCompletionSummaryChars: z.number().step(1).min(80).max(4_000).default(DEFAULT_CONFIG.sessionCompletionSummaryChars)
+    .description('Maximum code points of the latest assistant reply preview included in a session-completion notice.'),
+  actionTimeoutMs: z.number().step(1).min(500).max(300_000).default(DEFAULT_CONFIG.actionTimeoutMs),
+  heartbeatIntervalMs: z.number().step(1).min(1_000).max(600_000).default(DEFAULT_CONFIG.heartbeatIntervalMs),
+  heartbeatTimeoutMs: z.number().step(1).min(2_000).max(1_200_000).default(DEFAULT_CONFIG.heartbeatTimeoutMs),
+  reconnectMinMs: z.number().step(1).min(50).max(600_000).default(DEFAULT_CONFIG.reconnectMinMs),
+  reconnectMaxMs: z.number().step(1).min(100).max(3_600_000).default(DEFAULT_CONFIG.reconnectMaxMs),
+  allowUsers: z.array(z.string()).default([]).description('If non-empty, only these QQ user ids may reach the supervisor.'),
+  allowGroups: z.array(z.string()).default([]).description('If non-empty, only these QQ group ids may reach the supervisor.'),
+  denyUsers: z.array(z.string()).default([]).description('QQ user ids that are always ignored.'),
+  denyGroups: z.array(z.string()).default([]).description('QQ group ids that are always ignored.'),
+})
+
+/**
+ * Normalize the validated config into immutable concrete values. Empty values
+ * mean "use the default"; arrays become Sets of strings for fast checks.
+ * @param {Record<string, any>} input
+ */
+export function resolveConfig(input) {
+  const raw = input !== null && typeof input === 'object' ? input : {}
+  const get = (key, fallback) => raw[key] === undefined || raw[key] === null ? fallback : raw[key]
+  const defaults = DEFAULT_CONFIG
+  const transport = get('transport', defaults.transport) === 'client' ? 'client' : 'server'
+  const cwdInput = String(get('cwd', '') ?? '').trim()
+  const cwd = cwdInput.length > 0 ? cwdInput : path.join(os.homedir(), 'Q-dsh-workspace')
+  const memoryFile = path.basename(String(get('memoryFile', defaults.memoryFile) || defaults.memoryFile).trim() || defaults.memoryFile)
+  const personaFile = path.basename(String(get('personaFile', defaults.personaFile) || defaults.personaFile).trim() || defaults.personaFile)
+  const tokenEnv = String(get('tokenEnv', defaults.tokenEnv) ?? '').trim()
+  const envToken = tokenEnv.length > 0 ? process.env[tokenEnv] : undefined
+  const literalToken = String(get('token', '') ?? '').trim()
+  const token = typeof envToken === 'string' && envToken.trim().length > 0 ? envToken.trim() : literalToken
+  const list = value => new Set((Array.isArray(value) ? value : []).map(item => String(item).trim()).filter(Boolean))
+  const dshHomeInput = String(process.env.DSH_HOME ?? '').trim()
+  const dshHome = dshHomeInput.length > 0 ? path.resolve(dshHomeInput) : path.join(os.homedir(), '.dsh')
+  const historyFileInput = String(get('historyFile', '') ?? '').trim()
+  const historyFile = historyFileInput.length > 0
+    ? (path.isAbsolute(historyFileInput) ? path.normalize(historyFileInput) : path.resolve(dshHome, historyFileInput))
+    : path.join(dshHome, 'qq-supervisor', 'history.sqlite')
+
+  const resolved = {
+    transport,
+    listenHost: String(get('listenHost', defaults.listenHost) || defaults.listenHost),
+    listenPort: Number(get('listenPort', defaults.listenPort)),
+    listenPath: String(get('listenPath', defaults.listenPath) || defaults.listenPath),
+    wsUrl: String(get('wsUrl', defaults.wsUrl) ?? '').trim(),
+    token: token.length > 0 ? token : undefined,
+    tokenSource: tokenEnv.length > 0 && typeof envToken === 'string' && envToken.trim().length > 0
+      ? `env:${tokenEnv}`
+      : literalToken.length > 0 ? 'config' : 'none',
+    expectedSelfId: String(get('expectedSelfId', '') ?? '').trim(),
+    cwd,
+    memoryFile,
+    slangFile: String(get('slangFile', defaults.slangFile) ?? '').trim(),
+    personaFile,
+    provider: String(get('provider', '') ?? '').trim(),
+    model: String(get('model', '') ?? '').trim(),
+    digestIntervalMs: Number(get('digestIntervalMs', defaults.digestIntervalMs)),
+    digestAfterSendIntervalMs: Number(get('digestAfterSendIntervalMs', defaults.digestAfterSendIntervalMs)),
+    digestMaxBytes: Number(get('digestMaxBytes', defaults.digestMaxBytes)),
+    pokeDebounceMs: Number(get('pokeDebounceMs', defaults.pokeDebounceMs)),
+    reactionSyncEnabled: get('reactionSyncEnabled', defaults.reactionSyncEnabled) !== false,
+    fileSendMaxBytes: Number(get('fileSendMaxBytes', defaults.fileSendMaxBytes)),
+    fileSendTimeoutMs: Number(get('fileSendTimeoutMs', defaults.fileSendTimeoutMs)),
+    autoAcceptGroupInvites: get('autoAcceptGroupInvites', defaults.autoAcceptGroupInvites) !== false,
+    localDocsDir: String(get('localDocsDir', defaults.localDocsDir) ?? '').trim() || defaults.localDocsDir,
+    localDocsFiles: (Array.isArray(get('localDocsFiles', defaults.localDocsFiles)) ? get('localDocsFiles', defaults.localDocsFiles) : defaults.localDocsFiles)
+      .map(value => String(value ?? '').trim()).filter(Boolean),
+    maxMessageChars: Number(get('maxMessageChars', defaults.maxMessageChars)),
+    styleGateEnabled: get('styleGateEnabled', defaults.styleGateEnabled) === true,
+    styleMaxChars: Number(get('styleMaxChars', defaults.styleMaxChars)),
+    styleMaxConsecutiveText: Number(get('styleMaxConsecutiveText', defaults.styleMaxConsecutiveText)),
+    memoryPromptMaxBytes: Number(get('memoryPromptMaxBytes', defaults.memoryPromptMaxBytes)),
+    memoryMaxBytes: Number(get('memoryMaxBytes', defaults.memoryMaxBytes)),
+    memoryEmbeddingModelDir: String(get('memoryEmbeddingModelDir', defaults.memoryEmbeddingModelDir) ?? '').trim() || defaults.memoryEmbeddingModelDir,
+    sendRecallTimeoutMs: Number(get('sendRecallTimeoutMs', defaults.sendRecallTimeoutMs)),
+    sendRecallMemoryReasoningMinSimilarity: Number(get('sendRecallMemoryReasoningMinSimilarity', defaults.sendRecallMemoryReasoningMinSimilarity)),
+    sendRecallMemoryTextMinSimilarity: Number(get('sendRecallMemoryTextMinSimilarity', defaults.sendRecallMemoryTextMinSimilarity)),
+    sendRecallSlangReasoningMinSimilarity: Number(get('sendRecallSlangReasoningMinSimilarity', defaults.sendRecallSlangReasoningMinSimilarity)),
+    sendRecallSlangTextMinSimilarity: Number(get('sendRecallSlangTextMinSimilarity', defaults.sendRecallSlangTextMinSimilarity)),
+    autoMemoryRecallEnabled: get('autoMemoryRecallEnabled', defaults.autoMemoryRecallEnabled) !== false,
+    autoMemoryRecallTopK: Number(get('autoMemoryRecallTopK', defaults.autoMemoryRecallTopK)),
+    autoMemoryRecallMinSimilarity: Number(get('autoMemoryRecallMinSimilarity', defaults.autoMemoryRecallMinSimilarity)),
+    autoMemoryRecallMinScore: Number(get('autoMemoryRecallMinScore', defaults.autoMemoryRecallMinScore)),
+    autoMemoryRecallMaxChars: Number(get('autoMemoryRecallMaxChars', defaults.autoMemoryRecallMaxChars)),
+    autoMemoryRecallTimeoutMs: Number(get('autoMemoryRecallTimeoutMs', defaults.autoMemoryRecallTimeoutMs)),
+    autoMemoryRecallSlangEnabled: get('autoMemoryRecallSlangEnabled', defaults.autoMemoryRecallSlangEnabled) !== false,
+    autoMemoryRecallSlangTopK: Number(get('autoMemoryRecallSlangTopK', defaults.autoMemoryRecallSlangTopK)),
+    autoMemoryRecallSlangMinSimilarity: Number(get('autoMemoryRecallSlangMinSimilarity', defaults.autoMemoryRecallSlangMinSimilarity)),
+    autoMemoryRecallSlangMinScore: Number(get('autoMemoryRecallSlangMinScore', defaults.autoMemoryRecallSlangMinScore)),
+    historySemanticEnabled: get('historySemanticEnabled', defaults.historySemanticEnabled) !== false,
+    autoHistoryRecallEnabled: get('autoHistoryRecallEnabled', defaults.autoHistoryRecallEnabled) !== false,
+    autoHistoryRecallTopK: Number(get('autoHistoryRecallTopK', defaults.autoHistoryRecallTopK)),
+    autoHistoryRecallMinSimilarity: Number(get('autoHistoryRecallMinSimilarity', defaults.autoHistoryRecallMinSimilarity)),
+    autoHistoryRecallMinScore: Number(get('autoHistoryRecallMinScore', defaults.autoHistoryRecallMinScore)),
+    autoHistoryRecallMaxChars: Number(get('autoHistoryRecallMaxChars', defaults.autoHistoryRecallMaxChars)),
+    personaPromptMaxBytes: Number(get('personaPromptMaxBytes', defaults.personaPromptMaxBytes)),
+    personaMaxBytes: Number(get('personaMaxBytes', defaults.personaMaxBytes)),
+    mediaDir: String(get('mediaDir', defaults.mediaDir) || defaults.mediaDir).trim() || defaults.mediaDir,
+    mediaDownload: get('mediaDownload', defaults.mediaDownload) !== false,
+    mediaDownloadAmbient: get('mediaDownloadAmbient', defaults.mediaDownloadAmbient) === true,
+    mediaMaxBytes: Number(get('mediaMaxBytes', defaults.mediaMaxBytes)),
+    mediaTimeoutMs: Number(get('mediaTimeoutMs', defaults.mediaTimeoutMs)),
+    stickerMaxBytes: Number(get('stickerMaxBytes', defaults.stickerMaxBytes)),
+    stickerMaxCount: Number(get('stickerMaxCount', defaults.stickerMaxCount)),
+    stickerEmbeddingEnabled: get('stickerEmbeddingEnabled', defaults.stickerEmbeddingEnabled) !== false,
+    stickerEmbeddingModelDir: String(get('stickerEmbeddingModelDir', defaults.stickerEmbeddingModelDir) ?? '').trim() || defaults.stickerEmbeddingModelDir,
+    stickerEmbeddingPython: String(get('stickerEmbeddingPython', defaults.stickerEmbeddingPython) ?? '').trim() || defaults.stickerEmbeddingPython,
+    stickerEmbeddingIndexFile: String(get('stickerEmbeddingIndexFile', defaults.stickerEmbeddingIndexFile) ?? '').trim() || defaults.stickerEmbeddingIndexFile,
+    memeGalleryEnabled: get('memeGalleryEnabled', defaults.memeGalleryEnabled) !== false,
+    memeGalleryDir: String(get('memeGalleryDir', defaults.memeGalleryDir) ?? '').trim() || defaults.memeGalleryDir,
+    memeGalleryCaptureAmbient: get('memeGalleryCaptureAmbient', defaults.memeGalleryCaptureAmbient) !== false,
+    autoMemeRecallEnabled: get('autoMemeRecallEnabled', defaults.autoMemeRecallEnabled) !== false,
+    autoMemeRecallTopK: Number(get('autoMemeRecallTopK', defaults.autoMemeRecallTopK)),
+    autoMemeRecallMaxChars: Number(get('autoMemeRecallMaxChars', defaults.autoMemeRecallMaxChars)),
+    autoMemeRecallTimeoutMs: Number(get('autoMemeRecallTimeoutMs', defaults.autoMemeRecallTimeoutMs)),
+    autoMemeRecallImageMinScore: Number(get('autoMemeRecallImageMinScore', defaults.autoMemeRecallImageMinScore)),
+    autoMemeRecallTextMinScore: Number(get('autoMemeRecallTextMinScore', defaults.autoMemeRecallTextMinScore)),
+    historyMaxMessages: Number(get('historyMaxMessages', defaults.historyMaxMessages)),
+    historyFile,
+    historyBackfill: get('historyBackfill', defaults.historyBackfill) !== false,
+    sessionCompletionNotify: get('sessionCompletionNotify', defaults.sessionCompletionNotify) !== false,
+    sessionCompletionQuietMs: Number(get('sessionCompletionQuietMs', defaults.sessionCompletionQuietMs)),
+    sessionCompletionSummaryChars: Number(get('sessionCompletionSummaryChars', defaults.sessionCompletionSummaryChars)),
+    actionTimeoutMs: Number(get('actionTimeoutMs', defaults.actionTimeoutMs)),
+    heartbeatIntervalMs: Number(get('heartbeatIntervalMs', defaults.heartbeatIntervalMs)),
+    heartbeatTimeoutMs: Number(get('heartbeatTimeoutMs', defaults.heartbeatTimeoutMs)),
+    reconnectMinMs: Number(get('reconnectMinMs', defaults.reconnectMinMs)),
+    reconnectMaxMs: Number(get('reconnectMaxMs', defaults.reconnectMaxMs)),
+    allowUsers: list(get('allowUsers', [])),
+    allowGroups: list(get('allowGroups', [])),
+    denyUsers: list(get('denyUsers', [])),
+    denyGroups: list(get('denyGroups', [])),
+  }
+  // Prompt fields are volatile Config fields: keep reading them through the
+  // original Config references so Settings form saves take effect without
+  // remounting the plugin. resolveConfig() is also called with plain objects
+  // in tests, so accept either a Volatile holder or a plain value.
+  const liveValue = key => {
+    const holder = raw[key]
+    return holder !== null && typeof holder === 'object' && typeof holder.get === 'function'
+      ? holder.get()
+      : holder
+  }
+  for (const key of [
+    'personaPrompt',
+    ...Object.values(PERSONA_PROMPT_FIELDS),
+    'operatingPrompt',
+    'memoryPrompt',
+    'stickerDir',
+  ]) {
+    Object.defineProperty(resolved, key, {
+      enumerable: true,
+      get: () => {
+        const value = liveValue(key)
+        return typeof value === 'string' ? value : defaults[key]
+      },
+    })
+  }
+  Object.defineProperty(resolved, 'personaPreset', {
+    enumerable: true,
+    get: () => {
+      const value = liveValue('personaPreset')
+      return PERSONA_SETTING_VALUES.includes(value) ? value : defaults.personaPreset
+    },
+  })
+  Object.defineProperty(resolved, 'remindMissingSend', {
+    enumerable: true,
+    get: () => liveValue('remindMissingSend') !== false,
+  })
+  Object.defineProperty(resolved, 'autoMemoryRecallEnabled', {
+    enumerable: true,
+    get: () => liveValue('autoMemoryRecallEnabled') !== false,
+  })
+  Object.defineProperty(resolved, 'autoMemoryRecallSlangEnabled', {
+    enumerable: true,
+    get: () => liveValue('autoMemoryRecallSlangEnabled') !== false,
+  })
+  Object.defineProperty(resolved, 'autoHistoryRecallEnabled', {
+    enumerable: true,
+    get: () => liveValue('autoHistoryRecallEnabled') !== false,
+  })
+  Object.defineProperty(resolved, 'memoryMaxBytes', {
+    enumerable: true,
+    get: () => {
+      const value = Number(liveValue('memoryMaxBytes'))
+      return Number.isFinite(value) ? Math.min(4_194_304, Math.max(1_024, Math.trunc(value))) : defaults.memoryMaxBytes
+    },
+  })
+  Object.defineProperty(resolved, 'styleGateEnabled', {
+    enumerable: true,
+    get: () => liveValue('styleGateEnabled') === true,
+  })
+  Object.defineProperty(resolved, 'styleMaxChars', {
+    enumerable: true,
+    get: () => {
+      const value = Number(liveValue('styleMaxChars'))
+      return Number.isFinite(value) ? Math.min(200, Math.max(20, Math.trunc(value))) : defaults.styleMaxChars
+    },
+  })
+  Object.defineProperty(resolved, 'styleMaxConsecutiveText', {
+    enumerable: true,
+    get: () => {
+      const value = Number(liveValue('styleMaxConsecutiveText'))
+      return Number.isFinite(value) ? Math.min(10, Math.max(1, Math.trunc(value))) : defaults.styleMaxConsecutiveText
+    },
+  })
+  return resolved
+}
+
+export function passesAccess(config, record) {
+  const kind = record.chatKey.startsWith('group:') ? 'group' : 'private'
+  const id = record.chatKey.slice(record.chatKey.indexOf(':') + 1)
+  if (config.denyUsers.has(record.senderId)) return false
+  if (kind === 'group' && config.denyGroups.has(id)) return false
+  if (config.allowUsers.size > 0 && !config.allowUsers.has(record.senderId)) return false
+  if (kind === 'group' && config.allowGroups.size > 0 && !config.allowGroups.has(id)) return false
+  return true
+}

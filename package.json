@@ -1,0 +1,53 @@
+{
+  "name": "@local/dsh-qq-supervisor",
+  "version": "0.1.0",
+  "private": true,
+  "description": "OneBot 11 QQ supervisor for DeepSeek Harness: one persistent control session that manages DSH sessions from QQ.",
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "src",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md",
+    "AGENT_DEPLOYMENT.md",
+    "owner-qq.example.txt",
+    "THIRD_PARTY_NOTICES.md"
+  ],
+  "engines": {
+    "node": ">=22.13",
+    "dsh": "^0.3.0-rc.4"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "dependencies": {
+    "@deepseek-ai/schemastery": "~3.20.1",
+    "ws": "^8.23.4",
+    "zod": "^4.6.7"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-plugin-manager"
+      ]
+    }
+  },
+  "optionalDependencies": {
+    "@huggingface/transformers": "4.3.2"
+  }
+}

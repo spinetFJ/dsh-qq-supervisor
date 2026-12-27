@@ -1,0 +1,118 @@
+# QQ OneBot → DSH supervisor.
+#
+# The Host row owns the OneBot link and the one persistent supervisor Session.
+# The preset row gives that Session management tools plus a local workbench:
+# filesystem read/write/image, search, web search/fetch, PowerShell, background
+# jobs and the skill loader. Computer Use (cua_run_code / cua) is deliberately
+# NOT allowed for the QQ supervisor: the Host plugin also hides it from this
+# agent's tool view and removes the CUA prompt section. Other DSH sessions keep
+# their normal Computer Use tools. The Host plugin registers its own qq_*
+# tools on the supervisor agent at run time; their names are pre-listed here
+# so the preset's native tool registry exposes them.
+- insert:
+    - id: qq-supervisor
+      name: '@local/dsh-qq-supervisor'
+      config:
+        transport: server
+        listenHost: 127.0.0.1
+        listenPort: 6199
+        listenPath: /ws
+        digestIntervalMs: 300000
+        provider: deepseek-official
+        model: deepseek-flash
+    - id: preset-qq-supervisor
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: qq-supervisor
+        name: QQ 总控
+        description: QQ 上的 DSH 总控：管理会话、审批、设置、插件与定时任务，也能联网搜索/抓取网页、读写文件、运行 PowerShell、查看 QQ 图片/文件并保存、发送表情包。
+        order: 50
+        plugins:
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+          - id: tool-jobs
+            name: '@deepseek-ai/dsh-tool-jobs'
+          - id: tool-registry-native
+            name: '@deepseek-ai/dsh-tool-registry-native'
+            config:
+              allow:
+                - qq_chat
+                - qq_memory
+                - qq_persona
+                - qq_media
+                - qq_cd
+                - qq_workspace
+                - qq_sticker
+                - qq_meme
+                - qq_contacts
+                - qq_avatar
+                - qq_group_admin
+                - qq_local_docs
+                - qq_forward
+                - qq_image_search
+                - qq_toolkit
+                - dsh_sessions
+                - dsh_status
+                - dsh_approvals
+                - dsh_settings
+                - plugin_manager
+                - schedule_create
+                - schedule_list
+                - schedule_view
+                - schedule_edit
+                - read
+                - read_image
+                - write
+                - edit
+                - apply_patch
+                - glob
+                - grep
+                - bash
+                - pwsh
+                - web_search
+                - web_fetch
+                - skill
+                - job_output
+                - job_list
+                - job_kill
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+          - id: tool-plugin-manager
+            name: '@deepseek-ai/dsh-plugin-manager/tools'
+            disabled: !!js "!ctx.get('profileContext')"
+          - id: tool-schedule
+            name: '@deepseek-ai/dsh-tool-schedule'
