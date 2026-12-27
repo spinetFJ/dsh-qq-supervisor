@@ -58,6 +58,7 @@ test/helpers/harness.js   共享测试脚手架（fakeDomain/makeFakeCtx/makeFak
 
 ## 6. 变更与重载纪律
 
+- **下载须主人批准（2026-12-28 主人立规）**：不许擅自下载任何东西到磁盘，尤其是 DSH 安装包/更新包；要下先问主人。在线读取文档/源码（web_fetch）属正常侦察，不在此限。DSH 桌面应用本体由主人自己更新，代理只做插件侧适配。Downloads 里 hash 不符的 0.4 安装包（deepseek-harness-0.4.0-rc.1-win-x64.exe）未经主人发话不得动用或删除。
 - git：一个阶段/提取步骤一个 commit；message 用 `phase N: …` / `extract: …`；LF 行尾；不提交 owner-qq.txt（已 gitignore）。
 - 重载只用受控法：先杀 worker 进程树释放显存 → `plugin_manager set_plugin` 重载 → 复核宿主 PID 不变、显存回落、铃收发正常。**禁止冒进重载。**
 - 多代理并行开发：写域不相交才可并行；runtime.js 单写者；合并由 lead 审 diff + 跑全量。
