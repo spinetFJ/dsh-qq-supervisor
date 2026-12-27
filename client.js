@@ -286,13 +286,13 @@ window.__ModuleLoader__.load({
       tabsLabel: 'QQ 总控设置标签页',
       tabOverview: '概览',
       tabPersona: '人格',
-      tabPrompts: '提示词与记忆',
-      tabBehavior: 'QQ 行为',
-      tabAccess: '访问权限',
-      tabRecall: '召回与搜索',
-      tabMedia: '媒体与表情包',
+      tabPrompts: '提示词',
+      tabBehavior: '行为',
+      tabAccess: '权限',
+      tabRecall: '召回',
+      tabMedia: '媒体',
       tabWorkspace: '工作区',
-      tabConnection: '连接信息',
+      tabConnection: '连接',
       discard: '撤销修改',
       discarded: '已撤销本页未保存的修改。',
       invalidNumber: '请输入有效数字。',
@@ -597,13 +597,13 @@ window.__ModuleLoader__.load({
       tabsLabel: 'QQ supervisor settings tabs',
       tabOverview: 'Overview',
       tabPersona: 'Persona',
-      tabPrompts: 'Prompts & memory',
-      tabBehavior: 'QQ behavior',
+      tabPrompts: 'Prompts',
+      tabBehavior: 'Behavior',
       tabAccess: 'Access',
-      tabRecall: 'Recall & search',
-      tabMedia: 'Media & stickers',
+      tabRecall: 'Recall',
+      tabMedia: 'Media',
       tabWorkspace: 'Workspace',
-      tabConnection: 'Connection',
+      tabConnection: 'Connect',
       discard: 'Discard changes',
       discarded: 'Unsaved changes on this tab were discarded.',
       invalidNumber: 'Enter a valid number.',
@@ -976,7 +976,7 @@ window.__ModuleLoader__.load({
     const STYLE_CSS = [
       '.qq-supervisor-tabs { --qq-supervisor-tabs-inset: 2px; position: relative; display: grid; padding: var(--qq-supervisor-tabs-inset); border-radius: calc(var(--dsw-radius-md, 8px) + var(--qq-supervisor-tabs-inset)); background: var(--dsw-alias-bg-module-platform, var(--dsw-alias-bg-layer-2)); }',
       '.qq-supervisor-tab-indicator { position: absolute; inset: var(--qq-supervisor-tabs-inset) auto var(--qq-supervisor-tabs-inset) var(--qq-supervisor-tabs-inset); box-sizing: border-box; border: 0.5px solid var(--dsw-alias-border-l3); border-radius: var(--dsw-radius-md, 8px); background: var(--dsw-alias-bg-layer-3, var(--dsw-alias-bg-layer-2)); transition: transform 180ms ease; pointer-events: none; }',
-      '.qq-supervisor-tab { position: relative; display: inline-flex; align-items: center; justify-content: center; height: 30px; padding: 0 8px; border: none; border-radius: var(--dsw-radius-md, 8px); font-family: inherit; font-size: 13px; line-height: 20px; background: transparent; color: var(--dsw-alias-label-secondary); cursor: pointer; transition: color 180ms ease; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }',
+      '.qq-supervisor-tab { position: relative; display: inline-flex; align-items: center; justify-content: center; height: 30px; padding: 0 4px; border: none; border-radius: var(--dsw-radius-md, 8px); font-family: inherit; font-size: 12px; line-height: 20px; background: transparent; color: var(--dsw-alias-label-secondary); cursor: pointer; transition: color 180ms ease; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }',
       ".qq-supervisor-tab[aria-selected='true'] { color: var(--dsw-alias-label-primary); font-weight: 500; }",
       '@media (hover: hover) { .qq-supervisor-tab:hover { color: var(--dsw-alias-label-primary); } }',
       '.qq-supervisor-tab:focus-visible { outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: -2px; }',
@@ -1207,6 +1207,21 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * Read the OneBot link state from a setup-status `onebot` object. The Host
+     * client.state exposes { status, ready, ... }; older payloads used a
+     * `connected` boolean. Accept both; null means "unknown" (no link object).
+     * @param {unknown} onebot
+     * @returns {boolean|null}
+     */
+    function onebotConnected(onebot) {
+      if (onebot === null || typeof onebot !== 'object') return null
+      if (typeof onebot.ready === 'boolean') return onebot.ready
+      if (typeof onebot.connected === 'boolean') return onebot.connected
+      if (typeof onebot.status === 'string') return onebot.status === 'connected' || onebot.status === 'ready'
+      return null
+    }
+
+    /**
      * Derive the four setup-guide steps from a setup-status payload. Missing
      * keys stay unknown (null) so an old/absent endpoint shows a static guide.
      * @param {unknown} payload
@@ -1218,7 +1233,7 @@ window.__ModuleLoader__.load({
       const workspace = record && record.workspace !== null && typeof record.workspace === 'object' ? record.workspace : null
       const persona = record && record.persona !== null && typeof record.persona === 'object' ? record.persona : null
       const archive = record && record.archive !== null && typeof record.archive === 'object' ? record.archive : null
-      const connected = onebot && typeof onebot.connected === 'boolean' ? onebot.connected : null
+      const connected = onebotConnected(onebot)
       const rootKnown = (workspace && typeof workspace.root === 'string')
         || (record !== null && typeof record.workspaceRoot === 'string')
       const rootValue = workspace && typeof workspace.root === 'string'
@@ -2087,7 +2102,7 @@ window.__ModuleLoader__.load({
         setup.phase === 'loading' ? h('p', { style: styles.note, role: 'status' }, t('statusLoading')) : null,
         setup.phase === 'unavailable' ? h('p', { style: styles.warning, role: 'status' }, t('statusUnavailable')) : null,
         h('div', { style: styles.statGrid },
-          h(StatCard, { key: 'onebot', label: t('statOnebot'), value: onebot === null ? unknown : t(onebot.connected === true ? 'connConnected' : 'connDisconnected') }),
+          h(StatCard, { key: 'onebot', label: t('statOnebot'), value: onebotConnected(onebot) === null ? unknown : t(onebotConnected(onebot) === true ? 'connConnected' : 'connDisconnected') }),
           h(StatCard, { key: 'self', label: t('statSelfId'), value: onebot && onebot.selfId !== undefined && onebot.selfId !== null && String(onebot.selfId).length > 0 ? String(onebot.selfId) : unknown }),
           h(StatCard, { key: 'ws', label: t('statWorkspace'), value: workspace && typeof workspace.root === 'string' && workspace.root.length > 0 ? workspace.root : unknown }),
           h(StatCard, { key: 'persona', label: t('statPersona'), value: presetOption ? t(presetOption.label) : presetId }),
@@ -2542,10 +2557,7 @@ window.__ModuleLoader__.load({
           h('h2', { style: styles.heading }, t('title')),
           h(ConnectionBadge, {
             t,
-            connected: setup.payload && typeof setup.payload.onebot === 'object' && setup.payload.onebot !== null
-              && typeof setup.payload.onebot.connected === 'boolean'
-              ? setup.payload.onebot.connected
-              : null,
+            connected: onebotConnected(setup.payload && typeof setup.payload.onebot === 'object' && setup.payload.onebot !== null ? setup.payload.onebot : null),
           })),
         h('p', { style: styles.description }, t('description')))
 
