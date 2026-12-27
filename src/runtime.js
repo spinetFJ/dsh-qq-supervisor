@@ -12,17 +12,10 @@ import path from 'node:path'
 import { OneBotClient } from './onebot/client.js'
 import { normalizeMessageEvent, normalizePokeEvent } from './onebot/records.js'
 import { buildDigestEnvelope, buildMessageEnvelope, selectDigestPrefix } from './lib/envelope.js'
-import {
-  mergeKnownReactionUsers,
-  normalizeReactionSnapshot,
-  normalizeReactionUsers,
-  normalizeStoredReactions,
-  resolveReactionEmoji,
-} from './reactions.js'
 import { buildGroupMentionBody, takeGroupMentionContext } from './group-mention-context.js'
 import { publicAttachment } from './lib/attachment.js'
 import { parseChatKey } from './lib/keys.js'
-import { opaqueQqId, positiveNumericId, recallMessageId } from './lib/qq-ids.js'
+import { opaqueQqId, positiveNumericId } from './lib/qq-ids.js'
 import { passesAccess, resolveConfig } from './config.js'
 import { readMediaSource, resolveMediaRoot, saveMediaBytes, sniffImageType } from './media.js'
 import { moveDirectoryContents, moveFileSafely } from './fs-migrate.js'
@@ -77,6 +70,7 @@ import { AttachmentsService } from './services/attachments-service.js'
 import { EmbeddingService } from './services/embedding-service.js'
 import { StickerService } from './services/sticker-service.js'
 import { MemeService } from './services/meme-service.js'
+import { ReactionsService } from './services/reactions-service.js'
 import { LocalDocsIndex } from './local-docs.js'
 import { getLocalMemoryEmbedder, MultiSourceMemorySearch } from './memory-search.js'
 import { autoRecallQueriesForItem, formatAutoMemoryRecallBlock, parseAutoRecallMessages, selectAutoRecallHits } from './memory-auto-recall.js'
@@ -145,8 +139,6 @@ export class QQSupervisorRuntime {
     this.domain = undefined
     this.tools = []
     this.attachments = new Map()
-    this.reactionRefreshes = new Map()
-    this.reactionBackfillDone = new Set()
     this.groupNameRequests = new Map()
     this.lastPokeAt = new Map()
     this.recentOutboundFiles = []
@@ -239,6 +231,9 @@ export class QQSupervisorRuntime {
     // Media attachments/downloads and remote history fetches live in their
     // own service; all shared state stays on this runtime (service.rt).
     this.attachmentsService = new AttachmentsService(this)
+    // Emoji reactions (send/notice/sync/pending-delivered bookkeeping) live in
+    // their own service; the refresh map and backfill set are exclusive to it.
+    this.reactionsService = new ReactionsService(this)
   }
 
   log(level, ...args) {
@@ -1532,7 +1527,7 @@ export class QQSupervisorRuntime {
     const selfId = this.client?.selfId
     if (selfId === undefined) return
     if (event?.post_type === 'notice' && event?.notice_type === 'group_msg_emoji_like') {
-      await this.#handleGroupReactionNotice(event)
+      await this.handleGroupReactionNotice(event)
       return
     }
     const selfName = typeof this.client?.selfName === 'string' && this.client.selfName.trim().length > 0
@@ -1658,7 +1653,7 @@ export class QQSupervisorRuntime {
 
     const nextHistory = [...history, normalized].slice(-this.config.historyMaxMessages)
     await historyTable.put(normalized.chatKey, { items: nextHistory, updatedAt: Date.now() })
-    if (normalized.addressed) await this.#syncRecentReactionsForInbound(normalized)
+    if (normalized.addressed) await this.syncRecentReactionsForInbound(normalized)
     if (this.config.memeGalleryEnabled !== false && this.config.stickerEmbeddingEnabled !== false) {
       this.scheduleMemeGalleryIngest(normalized, history)
     }
@@ -1685,7 +1680,7 @@ export class QQSupervisorRuntime {
           }),
         }
       }
-      const relatedReactions = await this.#pendingReactionsForChats([wakeRecord.chatKey])
+      const relatedReactions = await this.pendingReactionsForChats([wakeRecord.chatKey])
       await this.#appendInbox({
         id: randomUUID(),
         kind: 'immediate',
@@ -1697,7 +1692,7 @@ export class QQSupervisorRuntime {
         text: buildMessageEnvelope(wakeRecord, { relatedReactions }),
         createdAt: Date.now(),
       })
-      await this.#markReactionRowsDelivered(relatedReactions)
+      await this.markReactionRowsDelivered(relatedReactions)
       this.schedulePump()
     } else {
       await this.domain.table('buffer').update(BUFFER_KEY, current => ({
@@ -1711,210 +1706,6 @@ export class QQSupervisorRuntime {
         const oldest = this.lastPokeAt.keys().next().value
         if (oldest === undefined) break
         this.lastPokeAt.delete(oldest)
-      }
-    }
-  }
-
-  /**
-   * NapCat's group reaction push identifies the actor. It is a notice, not a
-   * chat message: store the refreshed snapshot and let the next envelope carry
-   * it, rather than waking the supervisor for every reaction.
-   * @param {any} event
-   */
-  async #handleGroupReactionNotice(event) {
-    if (this.client?.ready !== true || typeof this.client.call !== 'function' || this.historyStore === undefined) return
-    const groupId = /^[1-9]\d*$/.test(String(event.group_id ?? '').trim()) ? String(event.group_id).trim() : ''
-    const messageId = String(event.message_id ?? '').trim()
-    if (groupId.length === 0 || !/^\d+$/.test(messageId) || messageId === '0') return
-    const actorId = /^[1-9]\d*$/.test(String(event.user_id ?? '').trim()) ? String(event.user_id).trim() : ''
-    const seeds = []
-    if (actorId.length > 0) {
-      const likes = Array.isArray(event.likes) ? event.likes : []
-      for (const like of likes) {
-        const emojiId = String(like?.emoji_id ?? like?.emojiId ?? '').trim()
-        if (emojiId.length > 0) seeds.push({ emojiId, userId: actorId, add: event.is_add !== false })
-      }
-    }
-    try {
-      await this.#refreshMessageReactions(`group:${groupId}`, messageId, seeds)
-    } catch (error) {
-      this.log('warn', `emoji reaction notice refresh failed for group:${groupId}/${messageId}: ${clipUtf8(String(error?.message ?? error), 300)}`)
-    }
-  }
-
-  /**
-   * Poll a small, bounded set of recent messages when a wake arrives. Group
-   * reaction notices are the primary source; this catches reactions on the
-   * arriving message, private reactions, and missed notices without scanning
-   * the whole archive or polling on a timer.
-   * @param {any} record
-   */
-  async #syncRecentReactionsForInbound(record) {
-    if (this.client?.ready !== true || typeof this.client.call !== 'function' || this.historyStore === undefined) return
-    if (this.config.reactionSyncEnabled === false) return
-    try {
-      const firstSync = !this.reactionBackfillDone.has(record.chatKey)
-      const recent = this.historyStore.search({
-        chat: record.chatKey,
-        limit: firstSync ? 10 : 3,
-        after: Date.now() - 24 * 60 * 60 * 1000,
-      }).messages
-      const ids = []
-      for (const row of recent) {
-        if (/^\d+$/.test(row.messageId) && row.messageId !== '0' && !ids.includes(row.messageId)) ids.push(row.messageId)
-      }
-      if (typeof record.replyTo === 'string' && /^\d+$/.test(record.replyTo)
-        && record.replyTo !== '0' && !ids.includes(record.replyTo)) {
-        ids.push(record.replyTo)
-      }
-      for (const id of ids.slice(0, firstSync ? 10 : 4)) {
-        await this.#refreshMessageReactions(record.chatKey, id, [])
-      }
-      this.reactionBackfillDone.add(record.chatKey)
-    } catch (error) {
-      this.log('warn', `emoji reaction sync failed for ${record.chatKey}: ${clipUtf8(String(error?.message ?? error), 300)}`)
-    }
-  }
-
-  /**
-   * Refresh one archived message's reaction snapshot from get_msg, resolving
-   * actors when a notice seed or the detail API supplies them. Calls are
-   * coalesced per message and bounded by a short timeout.
-   * @param {string} chatKey
-   * @param {string} messageId
-   * @param {{ emojiId?: string, userId: string, add: boolean }[]} [seeds]
-   */
-  async #refreshMessageReactions(chatKey, messageId, seeds = []) {
-    if (this.client?.ready !== true || typeof this.client.call !== 'function' || this.historyStore === undefined) return false
-    if (!/^\d+$/.test(messageId) || messageId === '0') return false
-    const key = `${chatKey}\u0000${messageId}`
-    const previousPromise = this.reactionRefreshes.get(key)
-    if (previousPromise !== undefined) return await previousPromise
-    const task = (async () => {
-      const previous = this.historyStore.findMessage(chatKey, messageId)
-      if (previous === undefined) return false
-      const data = await this.client.call('get_msg', { message_id: messageId }, { timeoutMs: 5_000 })
-      const base = normalizeReactionSnapshot(data?.emoji_likes_list)
-      const next = []
-      for (const reaction of base) {
-        const prior = (previous.reactions ?? []).find(item =>
-          item.emojiId === reaction.emojiId && item.emojiType === reaction.emojiType)
-        let users = normalizeReactionUsers(prior?.users ?? [])
-        for (const seed of seeds) {
-          if (seed.emojiId !== undefined && seed.emojiId !== reaction.emojiId) continue
-          if (seed.add) {
-            const current = users.find(user => user.userId === seed.userId)
-            if (current === undefined) users.push({ userId: seed.userId })
-          } else {
-            users = users.filter(user => user.userId !== seed.userId)
-          }
-        }
-        if (users.length < reaction.count) {
-          try {
-            const details = await this.client.call('get_emoji_likes', {
-              message_id: messageId,
-              emoji_id: reaction.emojiId,
-              emoji_type: reaction.emojiType,
-              count: 50,
-            }, { timeoutMs: 5_000 })
-            const fromApi = normalizeReactionUsers(details?.emoji_like_list ?? details?.emojiLikesList)
-            const merged = new Map(users.map(user => [user.userId, user]))
-            for (const user of fromApi) {
-              const priorUser = merged.get(user.userId)
-              merged.set(user.userId, { ...priorUser, ...user })
-            }
-            users = [...merged.values()]
-          } catch (error) {
-            this.log('warn', `get_emoji_likes failed for ${chatKey}/${messageId}/${reaction.emojiId}: ${clipUtf8(String(error?.message ?? error), 200)}`)
-          }
-        }
-        users = users.slice(0, reaction.count)
-        for (const user of users) {
-          if (user.name === undefined) {
-            const name = await this.#reactionActorName(chatKey, user.userId)
-            if (name !== undefined) user.name = name
-          }
-        }
-        next.push({
-          ...reaction,
-          ...(users.length > 0 ? { users } : {}),
-        })
-      }
-      const snapshot = normalizeStoredReactions(mergeKnownReactionUsers(previous.reactions ?? [], next))
-      const changed = this.historyStore.setMessageReactions(chatKey, messageId, snapshot)
-      if (changed) {
-        this.log('info', `emoji reactions updated for ${chatKey}/${messageId}: ${snapshot.map(item => `${item.emoji}x${item.count}`).join(', ') || 'none'}`)
-      }
-      return changed
-    })()
-    const wrapped = task.finally(() => {
-      if (this.reactionRefreshes.get(key) === wrapped) this.reactionRefreshes.delete(key)
-    })
-    this.reactionRefreshes.set(key, wrapped)
-    return await wrapped
-  }
-
-  /** @param {string} chatKey @param {string} userId */
-  async #reactionActorName(chatKey, userId) {
-    if (this.historyStore === undefined || !/^[1-9]\d*$/.test(userId)) return undefined
-    try {
-      const local = this.historyStore.search({ chat: chatKey, sender: userId, limit: 1 }).messages[0]
-      if (local !== undefined && typeof local.senderName === 'string' && local.senderName.trim().length > 0) {
-        return local.senderName.trim()
-      }
-      const anyChat = this.historyStore.search({ sender: userId, limit: 1 }).messages[0]
-      if (anyChat !== undefined && typeof anyChat.senderName === 'string' && anyChat.senderName.trim().length > 0) {
-        return anyChat.senderName.trim()
-      }
-    } catch { /* the numeric user id still identifies the actor */ }
-    return undefined
-  }
-
-  /**
-   * Read and shape unreported reaction snapshots for the listed chats.
-   * @param {string[]} chatKeys
-   */
-  async #pendingReactionsForChats(chatKeys) {
-    if (this.historyStore === undefined) return []
-    const rows = []
-    for (const chatKey of [...new Set(chatKeys)]) {
-      if (typeof chatKey !== 'string' || chatKey.length === 0) continue
-      try {
-        for (const row of this.historyStore.pendingReactionMessages(chatKey, 10)) {
-          if (!Array.isArray(row.reactions) || row.reactions.length === 0) continue
-          rows.push({
-            chatKey,
-            messageId: row.messageId,
-            shownReactions: row.reactions,
-            target: {
-              chatKey,
-              messageId: row.messageId,
-              senderId: row.senderId,
-              senderName: row.senderName,
-              isSelf: row.isSelf === true,
-              timeMs: row.timeMs,
-              text: row.text,
-            },
-            reactions: row.reactions,
-          })
-        }
-      } catch (error) {
-        this.log('warn', `could not read pending emoji reactions for ${chatKey}: ${clipUtf8(String(error?.message ?? error), 300)}`)
-      }
-    }
-    rows.sort((a, b) => (a.target.timeMs ?? 0) - (b.target.timeMs ?? 0)
-      || a.messageId.localeCompare(b.messageId))
-    return rows.slice(0, 20)
-  }
-
-  /** @param {any[]} rows */
-  async #markReactionRowsDelivered(rows) {
-    if (!Array.isArray(rows) || rows.length === 0 || this.historyStore === undefined) return
-    for (const row of rows) {
-      try {
-        this.historyStore.markReactionsDelivered(row.chatKey, row.messageId, row.shownReactions)
-      } catch (error) {
-        this.log('warn', `could not mark emoji reactions delivered for ${row.chatKey}/${row.messageId}: ${clipUtf8(String(error?.message ?? error), 200)}`)
       }
     }
   }
@@ -2013,7 +1804,7 @@ export class QQSupervisorRuntime {
       this.lastDigestTickAt = now
       if (selection.included.length === 0) return
       const reactionChats = [...new Set(selection.included.map(record => record.chatKey))]
-      const relatedReactions = await this.#pendingReactionsForChats(reactionChats)
+      const relatedReactions = await this.pendingReactionsForChats(reactionChats)
       const digestText = buildDigestEnvelope(selection.included, windowStart, windowEnd, { relatedReactions })
       const take = selection.included.length
       await bufferTable.update(BUFFER_KEY, current => ({ items: current.items.slice(take) }))
@@ -2023,7 +1814,7 @@ export class QQSupervisorRuntime {
         text: digestText,
         createdAt: now,
       })
-      await this.#markReactionRowsDelivered(relatedReactions)
+      await this.markReactionRowsDelivered(relatedReactions)
       this.schedulePump()
     } finally {
       this.digestRunning = false
@@ -3246,6 +3037,22 @@ export class QQSupervisorRuntime {
   /** Message-belongs/self lookup bridge for reactToMessage; delegates to the group-admin service. */
   async recallMessageInfo(address, chat, messageId) { return await this.groupAdminService.recallMessageInfo(address, chat, messageId) }
 
+  // -------------------------------------------------------------------------
+  // Emoji reactions (delegates; implementation lives in ReactionsService)
+  // -------------------------------------------------------------------------
+
+  /** Group reaction notice bridge for handleOneBotEvent; delegates to the reactions service. */
+  async handleGroupReactionNotice(event) { return await this.reactionsService.handleGroupReactionNotice(event) }
+
+  /** Wake-time reaction sync bridge for handleOneBotEvent; delegates to the reactions service. */
+  async syncRecentReactionsForInbound(record) { return await this.reactionsService.syncRecentReactionsForInbound(record) }
+
+  /** Pending reaction snapshots bridge for envelopes/digest; delegates to the reactions service. */
+  async pendingReactionsForChats(chatKeys) { return await this.reactionsService.pendingReactionsForChats(chatKeys) }
+
+  /** Mark shown reaction rows delivered bridge; delegates to the reactions service. */
+  async markReactionRowsDelivered(rows) { return await this.reactionsService.markReactionRowsDelivered(rows) }
+
   /** Call a read-only contact action through the connected OneBot link. */
   async #callOneBotContacts(action, params) {
     if (this.client === undefined || this.client.ready !== true) {
@@ -4220,73 +4027,8 @@ export class QQSupervisorRuntime {
     return result
   }
 
-  /**
-   * Add or remove an emoji reaction on one message (NapCat set_msg_emoji_like).
-   * Permission follows the qq_chat chat-scope model: the owner envelope may act
-   * in any chat; a non-owner only in their own private chat or the group of the
-   * current message. The target message must be proven to belong to that chat
-   * (archive first, get_msg fallback) so a reaction cannot land in another chat.
-   * Reactions are idempotent, so no durable send receipt is kept.
-   *
-   * @param {{ chat: string, messageId: string|number, emoji: string, set?: boolean }} input
-   */
-  async reactToMessage(input = {}) {
-    if (this.client === undefined) throw new Error('OneBot client is not configured (check transport/wsUrl)')
-    const chat = parseChatKey(input.chat)
-    const chatKey = `${chat.kind}:${chat.id}`
-    const scope = resolveHistoryScope(this.currentInboundText)
-    authorizeHistoryChat(scope, chatKey)
-    const messageId = recallMessageId(input.messageId)
-    if (!/^\d+$/.test(messageId)) throw new Error('react message_id must be a numeric QQ message id')
-    const { emojiId, emojiType, emoji } = resolveReactionEmoji(input.emoji)
-    if (input.set !== undefined && typeof input.set !== 'boolean') throw new Error('set must be a boolean (true adds, false removes)')
-    const set = input.set !== false
-
-    const info = await this.recallMessageInfo({ kind: chat.kind, id: chat.id }, chatKey, messageId)
-    if (info.lookup !== undefined) {
-      return {
-        status: 'uncertain',
-        chat: chatKey,
-        message_id: messageId,
-        emoji,
-        emoji_id: emojiId,
-        emoji_type: emojiType,
-        set,
-        error: 'could not verify the message belongs to this chat; set_msg_emoji_like was not called',
-      }
-    }
-    if (!info.belongs) {
-      throw new Error(`message_id ${messageId} was not verified to belong to ${chatKey}; set_msg_emoji_like was not called`)
-    }
-
-    try {
-      await this.client.call('set_msg_emoji_like', { message_id: messageId, emoji_id: emojiId, set }, { timeoutMs: 10_000 })
-    } catch (error) {
-      const code = typeof error?.code === 'string' ? error.code : ''
-      if (code === 'ONEBOT_TIMEOUT' || code === 'ONEBOT_DISCONNECTED') {
-        return {
-          status: 'uncertain',
-          chat: chatKey,
-          message_id: messageId,
-          emoji,
-          emoji_id: emojiId,
-          emoji_type: emojiType,
-          set,
-          error: clipUtf8(String(error?.message ?? error), 800),
-        }
-      }
-      throw new Error(`set_msg_emoji_like failed: ${String(error?.message ?? error)}`)
-    }
-    return {
-      status: 'confirmed',
-      chat: chatKey,
-      message_id: messageId,
-      emoji,
-      emoji_id: emojiId,
-      emoji_type: emojiType,
-      set,
-    }
-  }
+  /** Add/remove an emoji reaction on one message; implementation lives in ReactionsService. */
+  async reactToMessage(input = {}) { return await this.reactionsService.reactToMessage(input) }
 
   /**
    * Durably record parts whose OneBot send RPC already returned a success
