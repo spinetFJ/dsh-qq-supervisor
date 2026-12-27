@@ -11,7 +11,7 @@ import { QQSupervisorRuntime } from '../src/runtime.js'
 import { BUFFER_KEY, INBOX_KEY, META_KEY } from '../src/state.js'
 import { buildTools } from '../src/tools/index.js'
 
-const SELF = '2723978730'
+const SELF = '200002'
 const OTHER = '20001'
 const OWNER_ENVELOPE = `<qq-message chat="private:${OWNER_QQ}" sender_id="${OWNER_QQ}" addressed="true">主人要求发文件</qq-message>`
 const OTHER_ENVELOPE = `<qq-message chat="private:${OTHER}" sender_id="${OTHER}" addressed="true">发个文件给我</qq-message>`

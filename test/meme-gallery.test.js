@@ -15,6 +15,7 @@ import {
   formatAutoMemeRecallBlock,
   selectMemeRecallHits,
 } from '../src/meme-auto-recall.js'
+import { OWNER_QQ } from '../src/owner.js'
 
 // A real 1x1 PNG, with a trailing unique byte to exercise content hashing.
 const PNG_BASE = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64')
@@ -200,7 +201,7 @@ test('meme gallery search is current-chat-only, excludes the current message, de
 })
 
 test('extractMemeChatKeys and auto-recall selection carry only the exact chat', () => {
-  assert.equal(isMemeChatKey('private:1678619227'), true)
+  assert.equal(isMemeChatKey(`private:${OWNER_QQ}`), true)
   assert.equal(isMemeChatKey('group:abc'), false)
   assert.deepEqual(extractMemeChatKeys('<qq-message chat="group:1" sender_id="2">x</qq-message>'), ['group:1'])
   assert.deepEqual(extractMemeChatKeys('<qq-digest><qq-message chat="group:1" sender_id="2">x</qq-message><qq-message chat="group:2" sender_id="2">y</qq-message></qq-digest>'), ['group:1', 'group:2'])

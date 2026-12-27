@@ -8,6 +8,10 @@ import {
   buildPromptText,
 } from '../src/prompt.js'
 import { openQqToolkit } from '../src/toolkit-content.js'
+import { OWNER_QQ } from '../src/owner.js'
+
+// The exported template carries {{ownerQq}}; buildPromptText substitutes OWNER_QQ.
+const RENDERED_DEFAULT_OPERATING_PROMPT = DEFAULT_OPERATING_PROMPT.split('{{ownerQq}}').join(OWNER_QQ)
 
 /** Shape of cordis' Volatile<T> handed to apply() as a Config field. */
 function volatile(initial) {
@@ -36,7 +40,7 @@ test('default operating and memory prompts are the Config defaults and render to
     memoryText: '- 用户喜欢猫\n',
   }
   const text = buildPromptText(runtime)
-  assert.ok(text.startsWith(DEFAULT_OPERATING_PROMPT))
+  assert.ok(text.startsWith(RENDERED_DEFAULT_OPERATING_PROMPT))
   assert.match(text, /当前设置：群聊摘要间隔约 10 分钟；用 qq_chat send 发出消息后，下一轮约 30 秒后检查，未再发送则之后恢复 10 分钟；你的 DSH 会话 ID 是 supervisor-1。/)
   assert.match(text, /发送风格硬闸默认关闭/, 'the per-turn core says the style gate is off by default')
   assert.match(text, /发送风格硬闸当前关闭：普通文字没有单条字数上限，也没有连续条数限制/)
@@ -102,16 +106,16 @@ test('an empty operating prompt falls back to the built-in default; memory text 
   })
   const memoryText = '价格 $& 和 $1 与 {{memory}}'
   const text = buildPromptText({ config, sessionId: 's', memoryText })
-  assert.ok(text.startsWith(DEFAULT_OPERATING_PROMPT))
+  assert.ok(text.startsWith(RENDERED_DEFAULT_OPERATING_PROMPT))
   assert.match(text, /X 价格 \$& 和 \$1 与 \{\{memory\}\} \/ 价格 \$& 和 \$1 与 \{\{memory\}\}/)
 })
 
 test('the operating rulebook scopes workspace changes to the owner account', () => {
   const prompt = OPERATING_RULEBOOK
   assert.match(prompt, /^## 工作区权限配置$/m)
-  assert.match(prompt, /主人是 QQ 号 1678619227/)
+  assert.match(prompt, /主人是 QQ 号 <主人QQ>/)
   assert.match(prompt, /非主人.*不要直接执行/s)
-  assert.match(prompt, /主人本人从 QQ 1678619227 明确授意/)
+  assert.match(prompt, /主人本人从 QQ <主人QQ> 明确授意/)
   assert.match(prompt, /只读查询不受此限制/)
   assert.match(prompt, /不要用任何工具.*绕过这条权限规则/)
 })
@@ -161,7 +165,7 @@ test('the operating rulebook explains avatar lookup and privacy limits', () => {
   assert.match(prompt, /不传目标则查总控当前登录账号/)
   assert.match(prompt, /实际图片格式和本地 path/)
   assert.match(prompt, /非主人只能查自己的头像/)
-  assert.match(prompt, /主人 QQ 1678619227 私聊或单独 @ 时/)
+  assert.match(prompt, /主人 QQ <主人QQ> 私聊或单独 @ 时/)
   assert.match(prompt, /不要用批量枚举、遍历号码、批量扫描/)
   assert.match(prompt, /同时包含主人和非主人时，工具会保守拒绝查他人头像/)
 })
@@ -174,7 +178,7 @@ test('the operating rulebook explains durable history search and its privacy rul
   assert.match(prompt, /after \/ before/)
   assert.match(prompt, /按最新优先分页返回/)
   assert.match(prompt, /after 包含下界、before 不包含上界/)
-  assert.match(prompt, /主人 QQ 1678619227 私聊或单独 @/)
+  assert.match(prompt, /主人 QQ <主人QQ> 私聊或单独 @/)
   assert.match(prompt, /非主人只能搜自己的私聊或当前消息所在的群，并且必须明确传 chat/)
   assert.match(prompt, /不要用 pwsh \/ grep 等方式直接读归档数据库/)
   assert.match(prompt, /也保存 qq_chat send 成功发出的文本和表情包/)
@@ -231,7 +235,7 @@ test('the operating rulebook explains file sends, their ownership rules and echo
   assert.match(prompt, /相对 file 路径按你当前工作目录解析/)
   assert.match(prompt, /fileSendMaxBytes/)
   assert.match(prompt, /当前 QQ 信封全部 sender 是主人时才能发到任意合法目标/)
-  assert.match(prompt, /只能发到主人私聊 private:1678619227/)
+  assert.match(prompt, /只能发到主人私聊 private:<主人QQ>/)
   assert.match(prompt, /FILE_FORBIDDEN/)
   assert.match(prompt, /isSelf=true/)
   assert.match(prompt, /\[文件: 名称\]/)

@@ -9,7 +9,7 @@ import { resolveConfig } from '../src/config.js'
 import { QQSupervisorRuntime } from '../src/runtime.js'
 import { buildQqTools } from '../src/tools/qq.js'
 
-const SELF = '2723978730'
+const SELF = '200002'
 const OWNER_ENVELOPE = `<qq-message chat="private:${OWNER_QQ}" sender_id="${OWNER_QQ}" addressed="true">测试</qq-message>`
 const PNG = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',

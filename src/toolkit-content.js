@@ -123,7 +123,7 @@ const TOPIC_GROUPS = [
     title: '工作区与权限',
     summary: '主人权限底线、新建工作区、切目录、职责边界、人格',
     topics: [
-      { name: 'permissions', title: '工作区权限配置', summary: '主人 1678619227、非主人/混合摘要、不能绕过工具限制', lines: [27, 28, 29] },
+      { name: 'permissions', title: '工作区权限配置', summary: '主人 QQ（运行时注入）、非主人/混合摘要、不能绕过工具限制', lines: [27, 28, 29] },
       { name: 'qq_workspace', title: '新建工作区', summary: 'qq_workspace 新建空工作区、不能迁移/改名/复用、参数与结果', lines: [32, 33, 34, 35, 36, 88] },
       { name: 'qq_cd', title: 'qq_cd 切换会话目录', summary: '工作目录与记忆/人设/媒体缓存迁移', lines: [42, 87] },
       { name: 'roles', title: '总控职责与边界', summary: '职责、复杂任务派发、会话列表、隐私、人格优先级', lines: [39, 41, 43, 44, 45] },

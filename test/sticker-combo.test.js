@@ -44,7 +44,7 @@ function makeClient() {
   const calls = []
   return {
     calls,
-    selfId: '2723978730',
+    selfId: '200002',
     selfName: '铃',
     ready: true,
     async call(action, params) {

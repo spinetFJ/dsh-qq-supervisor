@@ -1,10 +1,9 @@
-# DSH Computer Use 系统段旧版全文（2026-12-26 冻结）
+# DSH Computer Use 系统段旧版存档（历史冻结文本）
 
-来源：线上总控请求的真实 `computer-use:dsh-cua` system section（Q-dsh 未改 DSH）。
+来源：早期总控会话中 DSH 注入的 `computer-use:dsh-cua` system section 原文（本插件未改 DSH）。
 
-- 字符数：16542
-- SHA-256：`353a3c12e9d450014adf64e5ce60cf75ff58201580d61803ac7af3f9dd47f3c4`
-- 用途：仅作历史存档。2026-12-27 起总控的 Computer Use 已关闭：`qq_toolkit` 不再提供 `computer/dsh-cua` 手册，总控系统提示也不再含该段；这里保留原文仅用于查阅/历史对照，不代表当前可用能力。
+- 用途：仅作历史存档。总控的 Computer Use 已整体关闭：`qq_toolkit` 不再提供 `computer/dsh-cua` 手册，总控系统提示也不再含该段；这里保留原文仅用于查阅/历史对照，不代表当前可用能力。其它 DSH 会话的 CUA 指引以 DSH 当前版本为准。
+- 文本为 DSH 上游指引的冻结快照，不含本插件用户的私人数据；原始字符数/哈希记录已随脱敏整理移除，精确对照请以对应版本 git 历史为准。
 
 <!-- BEGIN DSH_CUA_GUIDANCE_V1 -->
 

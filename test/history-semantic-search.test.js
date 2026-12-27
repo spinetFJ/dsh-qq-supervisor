@@ -5,10 +5,11 @@ import os from 'node:os'
 import path from 'node:path'
 
 import { QQHistoryStore } from '../src/history.js'
+import { OWNER_QQ } from '../src/owner.js'
 import { QQSupervisorRuntime } from '../src/runtime.js'
 import { buildTools } from '../src/tools/index.js'
 
-const OWNER = '1678619227'
+const OWNER = OWNER_QQ
 const OWNER_ENVELOPE = `<qq-message chat="private:${OWNER}" sender_id="${OWNER}" addressed="true">找旧消息</qq-message>`
 const GROUP_ENVELOPE = '<qq-message chat="group:900" sender_id="20001" addressed="true">群友找旧消息</qq-message>'
 

@@ -10,7 +10,7 @@ import { QQSupervisorRuntime } from '../src/runtime.js'
 import { buildTools } from '../src/tools/index.js'
 import { buildQqTools } from '../src/tools/qq.js'
 
-const BOT = '2723978730'
+const BOT = '200002'
 const PEER = '20002'
 const GROUP_ID = '1104554062'
 const OTHER = '20001'

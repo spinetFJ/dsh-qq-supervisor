@@ -9,7 +9,7 @@ import { OWNER_QQ } from '../src/owner.js'
 import { QQSupervisorRuntime } from '../src/runtime.js'
 import { buildTools, SUPERVISOR_TOOL_NAMES } from '../src/tools/index.js'
 
-const BOT = '2723978730'
+const BOT = '200002'
 const GROUP_ID = '1104554062'
 const OTHER = '20001'
 const OWNER_PRIVATE = `<qq-message chat="private:${OWNER_QQ}" sender_id="${OWNER_QQ}" addressed="true">群管理</qq-message>`

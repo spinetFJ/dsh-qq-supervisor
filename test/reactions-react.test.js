@@ -10,7 +10,7 @@ import { QQ_FACE_NAME_TO_ID, resolveReactionEmoji } from '../src/reactions.js'
 import { QQSupervisorRuntime } from '../src/runtime.js'
 import { buildQqTools } from '../src/tools/qq.js'
 
-const SELF = '2723978730'
+const SELF = '200002'
 const GROUP = 1095732993
 const CHAT = `group:${GROUP}`
 const TARGET = '1832874040'

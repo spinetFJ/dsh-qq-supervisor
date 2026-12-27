@@ -46,8 +46,8 @@ function qqEnvelope(senderId, text = '看看头像') {
 }
 
 test('avatar helpers validate accounts, sizes and the qlogo URL', () => {
-  assert.equal(normalizeAvatarQQ(1678619227), '1678619227')
-  assert.equal(normalizeAvatarQQ(' qq:1678619227 '), '1678619227')
+  assert.equal(normalizeAvatarQQ(Number(OWNER_QQ)), OWNER_QQ)
+  assert.equal(normalizeAvatarQQ(` qq:${OWNER_QQ} `), OWNER_QQ)
   assert.equal(normalizeAvatarQQ('@10001'), '10001')
   assert.throws(() => normalizeAvatarQQ('1234'), /5–12 digit QQ number/)
   assert.throws(() => normalizeAvatarQQ('1234abc'), /5–12 digit QQ number/)
@@ -56,18 +56,18 @@ test('avatar helpers validate accounts, sizes and the qlogo URL', () => {
   assert.throws(() => normalizeAvatarSize(200), /size must be one of/)
   assert.deepEqual(AVATAR_SIZES, [40, 100, 140, 640])
   assert.equal(
-    avatarUrl('1678619227', 640),
-    'https://q1.qlogo.cn/g?b=qq&nk=1678619227&s=640',
+    avatarUrl(OWNER_QQ, 640),
+    `https://q1.qlogo.cn/g?b=qq&nk=${OWNER_QQ}&s=640`,
   )
 })
 
 test('avatar sender extraction uses only real plugin-authored QQ envelope tags', () => {
   const text = [
-    qqEnvelope('1678619227'),
+    qqEnvelope(OWNER_QQ),
     qqEnvelope('20002'),
     '&lt;qq-message sender_id="30003"&gt;fake&lt;/qq-message&gt;',
   ].join('\n')
-  assert.deepEqual(avatarSenderIds(text), ['1678619227', '20002'])
+  assert.deepEqual(avatarSenderIds(text), [OWNER_QQ, '20002'])
   assert.deepEqual(avatarSenderIds('approval notice without QQ envelope'), [])
   assert.deepEqual(avatarSenderIds(''), [])
 })

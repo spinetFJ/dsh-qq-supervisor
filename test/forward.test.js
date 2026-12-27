@@ -10,6 +10,7 @@ import {
 import { renderOneBotMessage } from '../src/onebot/segments.js'
 import { normalizeMessageEvent } from '../src/onebot/records.js'
 import { buildMessageEnvelope } from '../src/lib/envelope.js'
+import { OWNER_QQ } from '../src/owner.js'
 
 const PNG_TINY = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
 
@@ -87,10 +88,10 @@ test('merged-forward placeholders carry the forward id into the inbound envelope
   const record = normalizeMessageEvent({
     post_type: 'message',
     message_type: 'private',
-    user_id: 1678619227,
+    user_id: Number(OWNER_QQ),
     message_id: 358586436,
     time: 1_700_000_000,
-    sender: { user_id: 1678619227, nickname: '主人' },
+    sender: { user_id: Number(OWNER_QQ), nickname: '主人' },
     message: [{ type: 'forward', data: { id: '7722886777304744580' } }],
   }, { selfId: '999999' })
   assert.ok(record)

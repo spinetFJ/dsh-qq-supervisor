@@ -14,10 +14,11 @@ import {
   parseHistoryTime,
   resolveHistoryScope,
 } from '../src/history.js'
+import { OWNER_QQ } from '../src/owner.js'
 import { QQSupervisorRuntime } from '../src/runtime.js'
 import { buildTools } from '../src/tools/index.js'
 
-const OWNER = '1678619227'
+const OWNER = OWNER_QQ
 const OWNER_ENVELOPE = `<qq-message chat="private:${OWNER}" sender_id="${OWNER}" addressed="true">查旧消息</qq-message>`
 const PNG = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
@@ -310,7 +311,7 @@ test('runtime archives every accepted inbound event, resolves old replies and ex
       runtime.currentInboundText = OWNER_ENVELOPE
       const tool = buildTools(runtime).find(candidate => candidate.name === 'qq_chat')
       const value = await tool.execute(
-        { action: 'search', chat: 'private:1678619227', limit: 5 },
+        { action: 'search', chat: `private:${OWNER}`, limit: 5 },
         { agent: { id: 'supervisor-test' }, signal: new AbortController().signal, callId: 'call-1' },
       )
       assert.equal(value.source, 'archive')

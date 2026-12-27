@@ -15,7 +15,7 @@ function makeRuntime(client) {
 function fakeClient(responses, calls = []) {
   return {
     ready: true,
-    selfId: '2723978730',
+    selfId: '200002',
     calls,
     async call(action, params, options) {
       calls.push({ action, params, options })

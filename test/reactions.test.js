@@ -16,7 +16,7 @@ import {
 import { QQSupervisorRuntime } from '../src/runtime.js'
 import { BUFFER_KEY, INBOX_KEY, META_KEY } from '../src/state.js'
 
-const SELF = '2723978730'
+const SELF = '200002'
 const GROUP = 1095732993
 const CHAT = `group:${GROUP}`
 const TARGET = '1533510735'
@@ -164,14 +164,14 @@ test('reaction helpers normalize ids, labels, counts and known actors', () => {
     count: 2,
   })
   assert.deepEqual(normalizeReactionUsers([
-    { user_id: '1678619227', nick_name: '' },
-    { user_id: '1678619227', nick_name: '主人' },
-  ]), [{ userId: '1678619227', name: '主人' }])
+    { user_id: OWNER_QQ, nick_name: '' },
+    { user_id: OWNER_QQ, nick_name: '主人' },
+  ]), [{ userId: OWNER_QQ, name: '主人' }])
   const merged = mergeKnownReactionUsers(
-    [{ emojiId: '66', emojiType: '1', count: 1, users: [{ userId: '1678619227', name: '主人' }] }],
+    [{ emojiId: '66', emojiType: '1', count: 1, users: [{ userId: OWNER_QQ, name: '主人' }] }],
     snapshot,
   )
-  assert.deepEqual(merged[0].users, [{ userId: '1678619227', name: '主人' }])
+  assert.deepEqual(merged[0].users, [{ userId: OWNER_QQ, name: '主人' }])
   assert.equal(normalizeStoredReactions(snapshot).length, 1)
 })
 
@@ -257,7 +257,7 @@ test('a group reaction notice records its actor and the next envelope shows it o
       assert.match(text, /emoji_type="1"/)
       assert.match(text, /count="1"/)
       assert.match(text, /known_users="1"/)
-      assert.match(text, /<qq-reaction-user user_id="1678619227" name="主人"\/>/)
+      assert.ok(text.includes(`<qq-reaction-user user_id="${OWNER_QQ}" name="主人"/>`))
 
       await runtime.handleOneBotEvent(groupMessage({ messageId: '271395695', text: '下一句', timeMs: now + 1_000 }))
       const next = inboxOf(runtime)[1]
@@ -314,7 +314,7 @@ test('wake-time get_msg polling catches reactions on recent own and inbound mess
       assert.match(text, /target_message_id="271395694"[^>]*emoji="微笑"[^>]*count="1"/)
       assert.match(text, /target_message_id="1533510735"[^>]*target_is_self="true"/)
       assert.match(text, /target_message_id="271395694"[^>]*target_is_self="false"/)
-      assert.match(text, /<qq-reaction-user user_id="1678619227" name="主人"\/>/)
+      assert.ok(text.includes(`<qq-reaction-user user_id="${OWNER_QQ}" name="主人"/>`))
       assert.ok(calls.some(call => call.action === 'get_msg' && String(call.params.message_id) === TARGET),
         'the first wake backfills the reaction on the older target')
       assert.ok(calls.filter(call => call.action === 'get_msg').length <= 11, 'polling is bounded per wake')

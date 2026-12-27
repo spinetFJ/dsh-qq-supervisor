@@ -6,6 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 
 import { DEFAULT_CONFIG, resolveConfig } from '../src/config.js'
+import { OWNER_QQ } from '../src/owner.js'
 import { QQSupervisorRuntime } from '../src/runtime.js'
 import { INBOX_KEY, META_KEY } from '../src/state.js'
 import { buildTools } from '../src/tools/index.js'
@@ -792,7 +793,7 @@ test('an addressed wakeup cancels a running supervisor turn and then steers the 
     }
     const { runtime } = makeRuntime(root, { services: env.services })
     runtime.abort = new AbortController()
-    const qqWakeup = '<qq-message chat="private:1678619227" sender_id="1678619227" addressed="true">new wakeup</qq-message>'
+    const qqWakeup = `<qq-message chat="private:${OWNER_QQ}" sender_id="${OWNER_QQ}" addressed="true">new wakeup</qq-message>`
     await runtime.domain.table('inbox').put(INBOX_KEY, {
       items: [{ id: 'wakeup-1', kind: 'immediate', interrupt: true, text: qqWakeup, createdAt: Date.now() }],
     })

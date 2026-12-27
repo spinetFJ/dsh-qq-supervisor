@@ -5,10 +5,11 @@ import os from 'node:os'
 import path from 'node:path'
 
 import { QQHistoryStore } from '../src/history.js'
+import { OWNER_QQ } from '../src/owner.js'
 import { HistorySemanticIndex, chunkHistoryText } from '../src/history-semantic-index.js'
 
-const OWNER = '1678619227'
-const SELF = '2723978730'
+const OWNER = OWNER_QQ
+const SELF = '200002'
 const OTHER = '123456789'
 const DAY = Date.UTC(2026, 11, 25, 2, 56)
 

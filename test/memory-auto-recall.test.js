@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 
 import { buildDigestEnvelope, buildMessageEnvelope } from '../src/lib/envelope.js'
+import { OWNER_QQ } from '../src/owner.js'
 import {
   autoRecallQueriesForItem,
   formatAutoMemoryRecallBlock,
@@ -10,7 +11,7 @@ import {
   selectAutoRecallHits,
 } from '../src/memory-auto-recall.js'
 
-const OWNER_ID = '1678619227'
+const OWNER_ID = OWNER_QQ
 const GROUP_KEY = 'group:934084340'
 const NOW = 1798285000000
 
@@ -37,7 +38,7 @@ test('auto-recall query extraction strips placeholders and only uses real QQ env
 
   const digest = buildDigestEnvelope([
     record({ chatKey: GROUP_KEY, chatName: '自检群', senderId: '10001', senderName: '群友', messageId: 'g1', text: '[图片]' }),
-    record({ chatKey: GROUP_KEY, chatName: '自检群', senderId: '10001', senderName: '群友', messageId: 'g2', text: '@2723978730 🤔 白饭是什么东西' }),
+    record({ chatKey: GROUP_KEY, chatName: '自检群', senderId: '10001', senderName: '群友', messageId: 'g2', text: '@200002 🤔 白饭是什么东西' }),
   ], NOW - 60_000, NOW)
   const digestMessages = parseAutoRecallMessages(digest)
   assert.equal(digestMessages.length, 1, 'placeholder-only messages are dropped from the query set')

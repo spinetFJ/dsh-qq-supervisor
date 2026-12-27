@@ -11,7 +11,7 @@
 # so the preset's native tool registry exposes them.
 - insert:
     - id: qq-supervisor
-      name: '@local/dsh-qq-supervisor'
+      name: 'dsh-qq-supervisor'
       config:
         transport: server
         listenHost: 127.0.0.1

@@ -50,10 +50,10 @@ source; the model files are kept on a local drive by the operator.
 - `sharp` 0.35.6 and its `@img/sharp-win32-x64` binary (Apache-2.0): https://github.com/lovell/sharp
 - `BAAI/bge-small-zh-v1.5` (MIT), ONNX conversion `Xenova/bge-small-zh-v1.5` (model card: https://huggingface.co/Xenova/bge-small-zh-v1.5, upstream: https://huggingface.co/BAAI/bge-small-zh-v1.5)
 
-The BAAI model card's MIT license applies to the model weights. The quantized
-local copy used by this installation is at
-`E:\models\qq-memory-embedding` and is not downloaded automatically by the
-plugin at runtime.
+The BAAI model card's MIT license applies to the model weights. The operator
+keeps a quantized local copy in the directory configured by
+`memoryEmbeddingModelDir` (example default: `E:/models/qq-memory-embedding`);
+the plugin does not download it automatically at runtime.
 
 ## Local Qwen3-VL embedding runtime and model
 
@@ -64,9 +64,10 @@ memory recall share a separate resident Python worker:
 - `sentence-transformers` (Apache-2.0): https://github.com/UKPLab/sentence-transformers
 - PyTorch and torchvision (BSD-style licenses): https://github.com/pytorch/pytorch and https://github.com/pytorch/vision
 
-The model weights and the Python environment are kept locally (by default
-under `E:\models\qq-sticker-qwen3vl` and `E:\models\qq-sticker-vl\venv`) and are
-not bundled in the plugin package. The plugin never downloads them at runtime.
+The model weights and the Python environment are kept locally by the operator
+(configurable example defaults: `E:/models/qq-sticker-qwen3vl` and
+`E:/models/qq-sticker-vl/venv`) and are not bundled in the plugin package.
+The plugin never downloads them at runtime.
 
 ## Kaalia0912/dsh-whale-musume-persona
 

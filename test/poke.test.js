@@ -12,7 +12,7 @@ import { QQSupervisorRuntime } from '../src/runtime.js'
 import { BUFFER_KEY, INBOX_KEY, META_KEY } from '../src/state.js'
 import { buildTools } from '../src/tools/index.js'
 
-const SELF = '2723978730'
+const SELF = '200002'
 const OTHER = '20001'
 const DENIED = '30003'
 const BASE = 1_700_000_000_000

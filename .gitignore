@@ -1,5 +1,34 @@
+# dependencies
 node_modules/
+
+# private deployment config (never commit)
+owner-qq.txt
+
+# logs / debug output
 pnpm-debug.log
 .debug.log
+*.log
+
+# local research / scratch notes
 research/
-owner-qq.txt
+
+# runtime data & derived indexes (must never be published)
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+history-semantic-index.sqlite*
+local-docs-index.json
+memory-semantic-index.json
+slang-semantic-index.json
+send-recall-*-vl-index.json
+sticker-index.json
+meme-vector-index.json
+gallery.json
+group-admin-audit.jsonl
+.qq-media/
+.qq-stickers/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+desktop.ini
