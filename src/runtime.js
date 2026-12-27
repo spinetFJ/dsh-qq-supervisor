@@ -25,8 +25,6 @@ import { opaqueQqId, positiveNumericId, recallMessageId } from './lib/qq-ids.js'
 import { passesAccess, resolveConfig } from './config.js'
 import { readMediaSource, resolveMediaRoot, saveMediaBytes, sniffImageType } from './media.js'
 import { moveDirectoryContents, moveFileSafely } from './fs-migrate.js'
-import { listStickers, removeSticker, resolveSticker, saveSticker } from './stickers.js'
-import { StickerEmbeddingWorker, StickerSemanticIndex } from './sticker-semantic.js'
 import {
   filterContacts,
   normalizeFriends,
@@ -74,13 +72,15 @@ import {
   parseGroupInviteCard,
 } from './group-invite.js'
 import { GroupAdminService } from './services/group-admin-service.js'
+import { EmbeddingService } from './services/embedding-service.js'
+import { StickerService } from './services/sticker-service.js'
+import { MemeService } from './services/meme-service.js'
 import { LocalDocsIndex } from './local-docs.js'
 import { getLocalMemoryEmbedder, MultiSourceMemorySearch } from './memory-search.js'
-import { QwenTextEmbedder, sendRecallVlIndexPaths } from './send-recall-vl.js'
 import { autoRecallQueriesForItem, formatAutoMemoryRecallBlock, parseAutoRecallMessages, selectAutoRecallHits } from './memory-auto-recall.js'
 import { HistorySemanticIndex } from './history-semantic-index.js'
 import { formatAutoHistoryRecallBlock, selectAutoHistoryHits } from './history-auto-recall.js'
-import { MemeGallery, MEME_GALLERY_DEFAULT_DIR, extractMemeChatKeys, isMemeChatKey } from './meme-gallery.js'
+import { extractMemeChatKeys, isMemeChatKey } from './meme-gallery.js'
 import { formatAutoMemeRecallBlock, selectMemeRecallHits } from './meme-auto-recall.js'
 import { installSupervisorSelfReloadGuard } from './safe-reload.js'
 import { assertQqStyleSendAllowed } from './qq-style-gate.js'
@@ -166,6 +166,13 @@ export class QQSupervisorRuntime {
     this.memoryPath = memoryPath(this.workspaceRoot, this.config.memoryFile)
     this.personaPath = personaPath(this.workspaceRoot, this.config.personaFile)
     this.mediaRoot = resolveMediaRoot(this.workspaceRoot, this.config.mediaDir)
+    // The embedding ecosystem (shared worker/VL store/prewarm, sticker cache
+    // and semantic index, meme gallery) lives in its own services; all shared
+    // state stays on this runtime and is read through service.rt. Created
+    // before lastStickerRoot because stickerRoot() delegates to the service.
+    this.embeddingService = new EmbeddingService(this)
+    this.stickerService = new StickerService(this)
+    this.memeService = new MemeService(this)
     this.lastStickerRoot = this.stickerRoot()
     this.stickerMigration = Promise.resolve()
     this.stickerSemantic = undefined
@@ -353,7 +360,7 @@ export class QQSupervisorRuntime {
     // owns indexing/formatting/one-per-turn state, and the stream middleware
     // owns the llm/stream + deferred-step injection mechanics.
     this.sendRecall = new SendRecallService({
-      getMemorySearchStore: () => this.#getSendRecallVlStore(),
+      getMemorySearchStore: () => this.getSendRecallVlStore(),
       enabled: this.config.stickerEmbeddingEnabled !== false,
       timeoutMs: this.config.sendRecallTimeoutMs,
       memoryReasoningMinSimilarity: this.config.sendRecallMemoryReasoningMinSimilarity,
@@ -397,7 +404,7 @@ export class QQSupervisorRuntime {
     }, { global: true })
     this.offVolatileUpdate = subscribe(this.ctx, DSH_EVENTS.loaderVolatileUpdate, () => {
       void this.syncPersonaMirror()
-      this.#scheduleStickerRelocation()
+      this.scheduleStickerRelocation()
     })
 
     this.relay.install()
@@ -1661,7 +1668,7 @@ export class QQSupervisorRuntime {
     await historyTable.put(normalized.chatKey, { items: nextHistory, updatedAt: Date.now() })
     if (normalized.addressed) await this.#syncRecentReactionsForInbound(normalized)
     if (this.config.memeGalleryEnabled !== false && this.config.stickerEmbeddingEnabled !== false) {
-      this.#scheduleMemeGalleryIngest(normalized, history)
+      this.scheduleMemeGalleryIngest(normalized, history)
     }
 
     if (normalized.addressed) {
@@ -2743,50 +2750,20 @@ export class QQSupervisorRuntime {
   }
 
   // -------------------------------------------------------------------------
-  // Sticker cache and sending
+  // Embedding ecosystem (delegates; implementations live in the services)
   // -------------------------------------------------------------------------
 
   /** Current effective sticker directory (follows the live stickerDir setting). */
-  stickerRoot() {
-    const setting = typeof this.config.stickerDir === 'string' && this.config.stickerDir.trim().length > 0
-      ? this.config.stickerDir.trim()
-      : '.qq-stickers'
-    return resolveMediaRoot(this.workspaceRoot, setting)
-  }
+  stickerRoot() { return this.stickerService.stickerRoot() }
 
-  #scheduleStickerRelocation() {
-    this.stickerMigration = this.stickerMigration
-      .then(() => this.relocateStickerCacheIfNeeded())
-      .catch(error => this.log('warn', `sticker directory migration failed: ${String(error?.message ?? error)}`))
-  }
+  /** Queue a sticker-cache relocation after a live stickerDir setting change. */
+  scheduleStickerRelocation() { return this.stickerService.scheduleStickerRelocation() }
 
-  /**
-   * When the live stickerDir setting changes, move every existing cache file
-   * to the new directory instead of leaving it behind.
-   */
-  async relocateStickerCacheIfNeeded() {
-    const next = this.stickerRoot()
-    const previous = this.lastStickerRoot
-    if (next === previous) return
-    try {
-      const stats = await moveDirectoryContents(previous, next)
-      for (const error of stats.errors) {
-        this.log('warn', `sticker migration skipped ${error.path}: ${error.message}`)
-      }
-      if (stats.movedFiles + stats.deduplicated + stats.renamed > 0) {
-        this.log('info', `sticker cache moved from ${previous} to ${next}: ${stats.movedFiles} files, ${stats.deduplicated} deduplicated, ${stats.renamed} renamed`)
-      }
-    } catch (error) {
-      this.log('warn', `could not move sticker cache from ${previous} to ${next}: ${String(error?.message ?? error)}`)
-    } finally {
-      this.lastStickerRoot = next
-    }
-  }
+  /** Move the existing sticker cache when the live stickerDir setting changed. */
+  async relocateStickerCacheIfNeeded() { return await this.stickerService.relocateStickerCacheIfNeeded() }
 
   /** @param {{ query?: string, limit?: number }} [options] */
-  async stickerList(options = {}) {
-    return listStickers(this.stickerRoot(), options)
-  }
+  async stickerList(options = {}) { return await this.stickerService.stickerList(options) }
 
   /**
    * Save an image from a QQ attachment or a local image path into the sticker
@@ -2794,106 +2771,27 @@ export class QQSupervisorRuntime {
    *
    * @param {{ attachmentId?: string, path?: string, name?: string, agent?: any, signal?: AbortSignal }} input
    */
-  async stickerSave(input = {}) {
-    const { attachmentId, name, agent, signal } = input
-    const sourcePath = input.path
-    let bytes
-    let fallbackName = name
-    if (attachmentId !== undefined && attachmentId !== null && String(attachmentId).trim().length > 0) {
-      const id = String(attachmentId).trim()
-      const download = await this.downloadAttachments([id], signal)
-      const item = download.results[0]
-      if (item === undefined || item.ok !== true) throw new Error(item?.error ?? `could not download attachment ${id}`)
-      bytes = await fs.readFile(item.path)
-      if (fallbackName === undefined || String(fallbackName).trim().length === 0) fallbackName = item.name
-    } else if (typeof sourcePath === 'string' && sourcePath.trim().length > 0) {
-      const cwd = this.#currentDirectory(agent)
-      const absolute = path.isAbsolute(sourcePath) ? sourcePath : path.resolve(cwd, sourcePath)
-      bytes = await fs.readFile(absolute)
-      if (fallbackName === undefined || String(fallbackName).trim().length === 0) {
-        fallbackName = path.basename(absolute, path.extname(absolute))
-      }
-    } else {
-      throw new Error('provide attachment_id or path to save a sticker')
-    }
-    const info = await saveSticker(this.stickerRoot(), {
-      bytes,
-      name: fallbackName,
-      maxBytes: this.config.stickerMaxBytes,
-      maxCount: this.config.stickerMaxCount,
-    })
-    return { ...info, directory: this.stickerRoot() }
-  }
+  async stickerSave(input = {}) { return await this.stickerService.stickerSave(input) }
 
   /** @param {string} spec */
-  async stickerRemove(spec) {
-    return removeSticker(this.stickerRoot(), spec)
-  }
+  async stickerRemove(spec) { return await this.stickerService.stickerRemove(spec) }
 
   /**
    * Resolve the local model, Python and vector-cache locations. Defaults point
    * at the E drive so installing the QQ runtime never puts a multimodal model
    * or its cache under the DSH home on C.
    */
-  #stickerEmbeddingPaths() {
-    const resolve = (value, fallback) => {
-      const configured = String(value ?? '').trim()
-      const selected = configured.length > 0 ? configured : fallback
-      return path.isAbsolute(selected) ? path.normalize(selected) : path.resolve(this.workspaceRoot, selected)
-    }
-    return {
-      modelDir: resolve(this.config.stickerEmbeddingModelDir, 'E:/models/qq-sticker-qwen3vl'),
-      pythonPath: resolve(this.config.stickerEmbeddingPython, 'E:/models/qq-sticker-vl/venv/Scripts/python.exe'),
-      indexFile: resolve(this.config.stickerEmbeddingIndexFile, 'E:/models/qq-sticker-vl/sticker-index.json'),
-    }
-  }
+  getStickerEmbeddingPaths() { return this.embeddingService.getStickerEmbeddingPaths() }
 
   /**
    * One resident Python/Qwen worker shared by sticker image search and the
    * text-side pre-send memory recall. Keeping one instance is what avoids a
    * second 4 GB model load.
    */
-  #getStickerEmbeddingWorker() {
-    const { modelDir, pythonPath, indexFile } = this.#stickerEmbeddingPaths()
-    const cacheDir = path.dirname(indexFile)
-    const key = JSON.stringify({ modelDir, pythonPath, cacheDir })
-    if (this.stickerEmbeddingWorker === undefined || this.stickerEmbeddingWorkerKey !== key) {
-      const previous = this.stickerEmbeddingWorker
-      if (previous !== undefined) {
-        void previous.stop().catch(error => this.log('warn', `sticker embedding worker stop: ${String(error?.message ?? error)}`))
-      }
-      this.stickerEmbeddingWorker = new StickerEmbeddingWorker({
-        pythonPath,
-        modelDir,
-        cacheDir,
-        device: 'auto',
-        log: (level, message) => this.log(level, message),
-      })
-      this.stickerEmbeddingWorkerKey = key
-    }
-    return this.stickerEmbeddingWorker
-  }
+  getStickerEmbeddingWorker() { return this.embeddingService.getStickerEmbeddingWorker() }
 
-  #getStickerSemanticIndex() {
-    const directory = this.stickerRoot()
-    const { modelDir, pythonPath, indexFile } = this.#stickerEmbeddingPaths()
-    const key = JSON.stringify({ directory, modelDir, pythonPath, indexFile })
-    if (this.stickerSemantic === undefined || this.stickerSemanticKey !== key) {
-      // Do not call the old index's stop(): its embedder is now the shared
-      // worker also used by send recall. The worker lifecycle is owned by
-      // #getStickerEmbeddingWorker()/runtime.stop(), not by one index.
-      const embedder = this.#getStickerEmbeddingWorker()
-      this.stickerSemantic = new StickerSemanticIndex({
-        directory,
-        indexFile,
-        embedder,
-        modelDir,
-        log: (level, message) => this.log(level, message),
-      })
-      this.stickerSemanticKey = key
-    }
-    return this.stickerSemantic
-  }
+  /** Sticker semantic index over the shared embedding worker; implementation lives in StickerService. */
+  getStickerSemanticIndex() { return this.stickerService.getStickerSemanticIndex() }
 
   /**
    * Search the cached stickers by meaning or pictured gesture. This only
@@ -2901,56 +2799,13 @@ export class QQSupervisorRuntime {
    *
    * @param {{ query?: string, limit?: number, minScore?: number, signal?: AbortSignal }} [input]
    */
-  async stickerSearch(input = {}) {
-    const query = String(input.query ?? '').trim()
-    if (query.length === 0) throw new Error('search requires a non-empty query')
-    if (this.config.stickerEmbeddingEnabled === false) {
-      throw new Error('sticker semantic search is disabled by stickerEmbeddingEnabled=false')
-    }
-    return await this.#getStickerSemanticIndex().search({
-      query,
-      limit: input.limit,
-      minScore: input.minScore,
-      signal: input.signal,
-    })
-  }
+  async stickerSearch(input = {}) { return await this.stickerService.stickerSearch(input) }
 
   /** Load the sticker vector index and make the local model worker resident. */
-  async warmStickerSemanticIndex() {
-    if (this.config.stickerEmbeddingEnabled === false) return undefined
-    return await this.#getStickerSemanticIndex().warmUp()
-  }
+  async warmStickerSemanticIndex() { return await this.stickerService.warmStickerSemanticIndex() }
 
-  #getSendRecallVlStore() {
-    const { modelDir, pythonPath, indexFile } = this.#stickerEmbeddingPaths()
-    const { memoryIndexFile, slangIndexFile } = sendRecallVlIndexPaths(indexFile)
-    const configuredSlang = String(this.config.slangFile ?? '').trim()
-    const slangPath = configuredSlang.length > 0
-      ? (path.isAbsolute(configuredSlang) ? path.normalize(configuredSlang) : path.resolve(this.workspaceRoot, configuredSlang))
-      : undefined
-    const key = JSON.stringify({
-      memoryPath: this.memoryPath,
-      memoryIndexFile,
-      slangPath: slangPath ?? '',
-      slangIndexFile,
-      modelDir,
-      pythonPath,
-    })
-    if (this.sendRecallVlStore === undefined || this.sendRecallVlStoreKey !== key) {
-      this.sendRecallVlStore = new MultiSourceMemorySearch({
-        memoryPath: this.memoryPath,
-        memoryIndexFile,
-        ...(slangPath === undefined ? {} : { slangPath }),
-        slangIndexFile,
-        embedder: new QwenTextEmbedder({
-          worker: this.#getStickerEmbeddingWorker(),
-          modelDir,
-        }),
-      })
-      this.sendRecallVlStoreKey = key
-    }
-    return this.sendRecallVlStore
-  }
+  /** Send-recall VL store over the shared embedding worker; implementation lives in EmbeddingService. */
+  getSendRecallVlStore() { return this.embeddingService.getSendRecallVlStore() }
 
   /**
    * Build/load the separate 2048-dimensional MEMORY.md + slang indexes for
@@ -2958,47 +2813,13 @@ export class QQSupervisorRuntime {
    * memory-semantic-index.json or slang-semantic-index.json (the manual BGE
    * indexes). Called only from the background prewarm task.
    */
-  async warmSendRecallVlStore() {
-    if (this.config.stickerEmbeddingEnabled === false) return undefined
-    const store = this.#getSendRecallVlStore()
-    const memory = await store.memory.ensureFresh()
-    const slang = store.slang === undefined ? undefined : await store.slang.ensureFresh()
-    return {
-      memoryChunks: memory.index.chunks.length,
-      memoryRebuilt: memory.rebuilt,
-      ...(slang === undefined ? {} : { slangChunks: slang.index.chunks.length, slangRebuilt: slang.rebuilt }),
-      memoryIndexFile: store.memory.indexFile,
-      ...(store.slang === undefined ? {} : { slangIndexFile: store.slang.indexFile }),
-    }
-  }
+  async warmSendRecallVlStore() { return await this.embeddingService.warmSendRecallVlStore() }
 
-  #memeGalleryPaths() {
-    const configured = String(this.config.memeGalleryDir ?? '').trim()
-    const selected = configured.length > 0 ? configured : MEME_GALLERY_DEFAULT_DIR
-    return path.isAbsolute(selected) ? path.normalize(selected) : path.resolve(this.workspaceRoot, selected)
-  }
-
-  #getMemeGallery() {
-    const directory = this.#memeGalleryPaths()
-    const { modelDir, pythonPath, indexFile } = this.#stickerEmbeddingPaths()
-    const key = JSON.stringify({ directory, modelDir, pythonPath, indexFile })
-    if (this.memeGallery === undefined || this.memeGalleryKey !== key) {
-      this.memeGallery = new MemeGallery({
-        directory,
-        embedder: this.#getStickerEmbeddingWorker(),
-        modelDir,
-        log: (level, message) => this.log(level, message),
-      })
-      this.memeGalleryKey = key
-    }
-    return this.memeGallery
-  }
+  /** Independent per-chat meme gallery; implementation lives in MemeService. */
+  getMemeGallery() { return this.memeService.getMemeGallery() }
 
   /** Load the separate meme gallery metadata/vectors during background prewarm. */
-  async warmMemeGallery() {
-    if (this.config.memeGalleryEnabled === false || this.config.stickerEmbeddingEnabled === false) return undefined
-    return await this.#getMemeGallery().warmUp()
-  }
+  async warmMemeGallery() { return await this.memeService.warmMemeGallery() }
 
   /**
    * Queue the independent meme-gallery capture for one accepted QQ message.
@@ -3006,77 +2827,7 @@ export class QQSupervisorRuntime {
    * media download semantics are unchanged for other callers. Text-only
    * messages still update the after-context of recent images in that chat.
    */
-  #scheduleMemeGalleryIngest(record, previousHistory) {
-    if (this.config.memeGalleryEnabled === false || this.config.stickerEmbeddingEnabled === false) return
-    if (!isMemeChatKey(record?.chatKey)) return
-    const snapshot = {
-      chatKey: record.chatKey,
-      chatName: record.chatName,
-      messageId: record.messageId,
-      senderId: record.senderId,
-      senderName: record.senderName,
-      timeMs: record.timeMs,
-      text: typeof record.text === 'string' ? record.text : '',
-      addressed: record.addressed === true,
-      attachments: Array.isArray(record.attachments)
-        ? record.attachments.map(attachment => ({ ...attachment }))
-        : [],
-    }
-    const contextBefore = Array.isArray(previousHistory)
-      ? previousHistory.slice(-8).map(message => ({
-        messageId: message?.messageId,
-        senderId: message?.senderId,
-        senderName: message?.senderName,
-        timeMs: message?.timeMs,
-        text: message?.text,
-      }))
-      : []
-    const task = this.memeGalleryIngestChain.then(async () => {
-      if (this.stopping) return
-      const gallery = this.#getMemeGallery()
-      const images = []
-      const mayCaptureImages = snapshot.addressed || this.config.memeGalleryCaptureAmbient !== false
-      if (mayCaptureImages && snapshot.attachments.length > 0) {
-        const table = this.domain.table('media')
-        for (const attachment of snapshot.attachments) {
-          if (attachment?.kind !== 'image' || typeof attachment.id !== 'string') continue
-          const row = table.get(attachment.id)
-          if (row === undefined || row.kind !== 'image') continue
-          let ready = row
-          const alreadyDownloaded = row.status === 'downloaded'
-            && typeof row.path === 'string' && row.path.length > 0
-          if (!alreadyDownloaded) {
-            if (this.config.mediaDownload !== true) continue
-            try {
-              ready = await this.#downloadMediaRow(row, this.abort?.signal)
-            } catch (error) {
-              if (!this.stopping) {
-                this.log('warn', `meme gallery image download failed for ${attachment.id}: ${String(error?.message ?? error)}`)
-              }
-              continue
-            }
-          }
-          if (this.stopping || ready?.status !== 'downloaded' || typeof ready.path !== 'string') continue
-          images.push({ id: attachment.id, path: ready.path, ...(ready.name === undefined ? {} : { name: ready.name }) })
-        }
-      }
-      if (this.stopping) return
-      await gallery.ingestMessage({
-        chatKey: snapshot.chatKey,
-        chatName: snapshot.chatName,
-        messageId: snapshot.messageId,
-        senderId: snapshot.senderId,
-        senderName: snapshot.senderName,
-        timeMs: snapshot.timeMs,
-        text: snapshot.text,
-        images,
-        contextBefore,
-      })
-    }).catch(error => {
-      if (!this.stopping) this.log('warn', `meme gallery ingest failed: ${String(error?.message ?? error)}`)
-    })
-    this.memeGalleryIngestChain = task
-  }
+  scheduleMemeGalleryIngest(record, previousHistory) { return this.memeService.scheduleMemeGalleryIngest(record, previousHistory) }
 
   /**
    * Fire-and-forget background prewarm for the sticker embedding worker.
@@ -3084,55 +2835,13 @@ export class QQSupervisorRuntime {
    * never throws and never delays runtime start. If the feature is disabled
    * or the runtime is stopping, no worker or index is created.
    */
-  startStickerSemanticPrewarm() {
-    if (this.config.stickerEmbeddingEnabled === false || this.stopping) return undefined
-    if (this.stickerSemanticPrewarm !== undefined) return this.stickerSemanticPrewarm
-    const task = Promise.resolve().then(async () => {
-      if (this.stopping) return undefined
-      const startedAt = Date.now()
-      const info = await this.warmStickerSemanticIndex()
-      if (info === undefined || this.stopping) return undefined
-      this.log('info', `sticker embedding prewarm ready in ${Date.now() - startedAt}ms: ${info.model} indexed=${info.indexed} vectors=${info.vectors}${info.device === undefined ? '' : ` device=${info.device}`}${info.dimension === undefined ? '' : ` dimension=${info.dimension}`}`)
-      try {
-        const recall = await this.warmSendRecallVlStore()
-        if (recall !== undefined && !this.stopping) {
-          this.log('info', `send recall VL index prewarm ready: memoryChunks=${recall.memoryChunks} slangChunks=${recall.slangChunks ?? 0} memoryRebuilt=${recall.memoryRebuilt === true} slangRebuilt=${recall.slangRebuilt === true}`)
-        }
-      } catch (error) {
-        if (!this.stopping) {
-          this.log('warn', `send recall VL index prewarm failed; send recall will retry lazily: ${String(error?.message ?? error)}`)
-        }
-      }
-      try {
-        const gallery = await this.warmMemeGallery()
-        if (gallery !== undefined && !this.stopping) {
-          this.log('info', `meme gallery prewarm ready: entries=${gallery.entries} images=${gallery.images} vectors=${gallery.vectors} repairedVectors=${gallery.repairedVectors}`)
-        }
-      } catch (error) {
-        if (!this.stopping) {
-          this.log('warn', `meme gallery prewarm failed; qq_meme and automatic meme recall will retry lazily: ${String(error?.message ?? error)}`)
-        }
-      }
-      return info
-    }).catch(error => {
-      if (!this.stopping) this.log('warn', `sticker embedding prewarm failed; qq_sticker search will retry lazily: ${String(error?.message ?? error)}`)
-      return undefined
-    }).finally(() => {
-      if (this.stickerSemanticPrewarm === task) this.stickerSemanticPrewarm = undefined
-    })
-    this.stickerSemanticPrewarm = task
-    return task
-  }
+  startStickerSemanticPrewarm() { return this.embeddingService.startStickerSemanticPrewarm() }
 
   /** @param {string} spec */
-  async #readStickerForSend(spec) {
-    const info = await resolveSticker(this.stickerRoot(), spec)
-    const bytes = await fs.readFile(info.path)
-    if (bytes.length > this.config.stickerMaxBytes) {
-      throw new Error(`sticker is ${bytes.length} bytes, over the ${this.config.stickerMaxBytes}-byte sticker limit`)
-    }
-    return { ...info, bytes }
-  }
+  async readStickerForSend(spec) { return await this.stickerService.readStickerForSend(spec) }
+
+  /** Current working directory of the calling supervisor session (public bridge; stays here until the workspace step). */
+  currentDirectory(agent) { return this.#currentDirectory(agent) }
 
   /** Current working directory of the calling supervisor session. */
   #currentDirectory(agent) {
@@ -3578,7 +3287,7 @@ export class QQSupervisorRuntime {
         continue
       }
       try {
-        const updated = await this.#downloadMediaRow(row, this.abort?.signal)
+        const updated = await this.downloadMediaRow(row, this.abort?.signal)
         next.push(publicAttachment(updated))
       } catch (error) {
         const latest = table.get(attachment.id)
@@ -3659,6 +3368,9 @@ export class QQSupervisorRuntime {
     }
     return [...new Set(sources)]
   }
+
+  /** Public bridge for the meme service and attachment callers; implementation stays here until the attachments step. */
+  async downloadMediaRow(row, signal) { return await this.#downloadMediaRow(row, signal) }
 
   /**
    * Download one media row, trying its direct segment URL first and then a
@@ -3753,7 +3465,7 @@ export class QQSupervisorRuntime {
         continue
       }
       try {
-        const updated = await this.#downloadMediaRow(row, signal)
+        const updated = await this.downloadMediaRow(row, signal)
         results.push(compact({
           id,
           ok: true,
@@ -4306,7 +4018,7 @@ export class QQSupervisorRuntime {
     const chatKey = `${chat.kind}:${chat.id}`
     const text = typeof input.text === 'string' ? input.text : ''
     const stickerName = input.sticker === undefined || input.sticker === null ? '' : String(input.sticker).trim()
-    const sticker = stickerName.length > 0 ? await this.#readStickerForSend(stickerName) : undefined
+    const sticker = stickerName.length > 0 ? await this.readStickerForSend(stickerName) : undefined
     if (text.trim().length === 0 && sticker === undefined) {
       throw new Error('send requires non-whitespace text or a sticker name')
     }
@@ -5778,7 +5490,7 @@ export class QQSupervisorRuntime {
 
     let timer
     try {
-      const gallery = this.#getMemeGallery()
+      const gallery = this.getMemeGallery()
       const attempt = (async () => {
         const hits = []
         for (const imagePath of imagePaths) {
@@ -5919,85 +5631,16 @@ export class QQSupervisorRuntime {
     }
   }
 
-  #currentMemeChatKey() {
-    const keys = extractMemeChatKeys(this.currentInboundText)
-    if (keys.length !== 1) {
-      const error = new Error(
-        'qq_meme requires the current QQ envelope to contain exactly one chat; group digests, mixed notices and non-QQ prompts cannot search across meme galleries',
-      )
-      error.code = 'MEME_SCOPE_FORBIDDEN'
-      throw error
-    }
-    return keys[0]
-  }
-
   /**
    * Manual, current-chat-only image search over the independently stored QQ
    * meme gallery. Never sends a QQ message or changes the gallery.
    *
    * @param {{ query?: string, imagePath?: string, attachmentId?: string, limit?: number, minSimilarity?: number }} input
    */
-  async memeSearch(input = {}) {
-    if (this.config.memeGalleryEnabled === false || this.config.stickerEmbeddingEnabled === false) {
-      throw new Error('meme gallery is disabled by memeGalleryEnabled=false or stickerEmbeddingEnabled=false')
-    }
-    const chatKey = this.#currentMemeChatKey()
-    const query = typeof input.query === 'string' ? input.query.trim() : ''
-    const rawImagePath = typeof input.imagePath === 'string' ? input.imagePath.trim() : ''
-    const rawAttachmentId = typeof input.attachmentId === 'string' || typeof input.attachmentId === 'number'
-      ? String(input.attachmentId).trim()
-      : ''
-    if (query.length === 0 && rawImagePath.length === 0 && rawAttachmentId.length === 0) {
-      throw new Error('qq_meme search requires query, image_path or attachment_id')
-    }
-    if (rawImagePath.length > 0 && rawAttachmentId.length > 0) {
-      throw new Error('qq_meme search accepts either image_path or attachment_id, not both')
-    }
-    let imagePath
-    if (rawAttachmentId.length > 0) {
-      const row = this.domain?.table?.('media')?.get(rawAttachmentId)
-      if (row === undefined || row.kind !== 'image') throw new Error(`unknown QQ image attachment id: ${rawAttachmentId}`)
-      if (row.chatKey !== chatKey) {
-        const error = new Error('permission denied: qq_meme attachment_id belongs to another chat; only the current chat gallery is searchable')
-        error.code = 'MEME_SCOPE_FORBIDDEN'
-        throw error
-      }
-      let ready = row
-      if (ready.status !== 'downloaded' || typeof ready.path !== 'string' || ready.path.length === 0) {
-        if (this.config.mediaDownload !== true) {
-          throw new Error('QQ image attachment is not downloaded and mediaDownload=false')
-        }
-        ready = await this.#downloadMediaRow(row, this.abort?.signal)
-      }
-      imagePath = ready.path
-    } else if (rawImagePath.length > 0) {
-      imagePath = path.isAbsolute(rawImagePath) ? path.normalize(rawImagePath) : path.resolve(this.workspaceRoot, rawImagePath)
-    }
-    const topK = typeof input.limit === 'number' && Number.isFinite(input.limit)
-      ? Math.max(1, Math.min(10, Math.trunc(input.limit)))
-      : 5
-    const minSimilarity = typeof input.minSimilarity === 'number' && Number.isFinite(input.minSimilarity)
-      ? Math.max(0, Math.min(1, input.minSimilarity))
-      : 0
-    const result = await this.#getMemeGallery().search({
-      chatKey,
-      ...(query.length > 0 ? { query } : {}),
-      ...(imagePath === undefined ? {} : { imagePath }),
-      topK,
-      minSimilarity,
-    })
-    return { ok: true, action: 'search', ...result }
-  }
+  async memeSearch(input = {}) { return await this.memeService.memeSearch(input) }
 
   /** Current-chat gallery counts plus aggregate sizes; no other-chat content. */
-  async memeGalleryStatus() {
-    if (this.config.memeGalleryEnabled === false || this.config.stickerEmbeddingEnabled === false) {
-      throw new Error('meme gallery is disabled by memeGalleryEnabled=false or stickerEmbeddingEnabled=false')
-    }
-    const chatKey = this.#currentMemeChatKey()
-    const gallery = this.#getMemeGallery()
-    return { ok: true, action: 'status', chatKey, ...(await gallery.status(chatKey)) }
-  }
+  async memeGalleryStatus() { return await this.memeService.memeGalleryStatus() }
 
   #getLocalDocsStore() {
     const indexFile = path.join(path.dirname(this.config.historyFile), 'local-docs-index.json')
