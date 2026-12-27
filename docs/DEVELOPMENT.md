@@ -63,7 +63,7 @@ test/helpers/harness.js   共享测试脚手架（fakeDomain/makeFakeCtx/makeFak
 
 ## 7. 已知债务 / Backlog
 
-- [ ] runtime.js 拆分（阶段 2，8 步串行提取，蓝图见任务板）。
+- [x] runtime.js 拆分（阶段 2 完成：8 步提取出 11 个服务到 src/services/，runtime.js 6863→2651 行，只剩编排/生命周期/入站分发/回合记账/persona/历史查询面；每步定向+金丝雀测试背书）。
 - [ ] DSH 0.4 升级适配：engines 范围、workspaceMainDirectory 多环境、forkSession origin、compaction minSummaryTokens 预算复查（升级决策后才做）。
 - [ ] 设置前端改造（client.js 设置面板）：可设置项少、操作不便；待排期。
 - [ ] agents.createFromData 的 `mode:"create"` 在 0.4 被忽略（低风险清理）。
