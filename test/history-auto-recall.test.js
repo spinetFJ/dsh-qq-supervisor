@@ -62,8 +62,8 @@ test('automatic history recall renders a separate untrusted block with chat, tim
     senderId: '200002',
     senderName: '铃',
     isSelf: true,
-    chat: 'group:934084340',
-    chatKey: 'group:934084340',
+    chat: 'group:900003',
+    chatKey: 'group:900003',
     chatName: '测试群',
     text: '我也记得那天做了运动',
     similarity: 0.79,
@@ -81,7 +81,7 @@ test('automatic history recall renders a separate untrusted block with chat, tim
   assert.ok(block.text.includes(`时间：2026-12-25T02:56:04+08:00｜发送者：主人（QQ ${OWNER_QQ}）`))
   assert.match(block.text, /相似度：0\.8350｜综合分：0\.7930/)
   assert.match(block.text, /原文：我今天做了一天仰卧起坐了/)
-  assert.match(block.text, /\[2\] chat：group:934084340（测试群）/)
+  assert.match(block.text, /\[2\] chat：group:900003（测试群）/)
   assert.match(block.text, /发送者：铃（QQ 200002）（总控自己发出）/)
   assert.equal(block.includedCount, 2)
   assert.equal(block.chars, Array.from(block.text).length)

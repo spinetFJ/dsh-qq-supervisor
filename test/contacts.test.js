@@ -63,7 +63,7 @@ test('group lookup filters, normalizes and paginates group rows', async () => {
   const calls = []
   const client = fakeClient({
     get_group_list: [
-      { group_id: 1026597174, group_name: '绘理聊天屋', group_remark: '', member_count: 5, max_member_count: 500, group_all_shut: 0 },
+      { group_id: 900001, group_name: '示例群甲', group_remark: '', member_count: 5, max_member_count: 500, group_all_shut: 0 },
       { group_id: 907416249, group_name: 'Phir集线器', group_remark: '技术群', member_count: 233, max_member_count: 2000 },
       { group_id: 123, group_name: '其它群', group_remark: '', member_count: 10, max_member_count: 200 },
     ],
@@ -92,26 +92,26 @@ test('group lookup filters, normalizes and paginates group rows', async () => {
 test('group member lookup resolves group names and ids, filters and strips profile details', async () => {
   const calls = []
   const groupRows = [
-    { group_id: 1026597174, group_name: '绘理聊天屋', group_remark: '', member_count: 5, max_member_count: 500 },
+    { group_id: 900001, group_name: '示例群甲', group_remark: '', member_count: 5, max_member_count: 500 },
     { group_id: 907416249, group_name: 'Phir集线器', group_remark: '技术群', member_count: 233, max_member_count: 2000 },
   ]
   const memberRows = [
-    { group_id: 1026597174, user_id: 10001, nickname: 'Alice', card: '管理员Alice', role: 'admin', title: '管理', age: 20, phone_num: '13800000000' },
-    { group_id: 1026597174, user_id: 10002, nickname: 'Bob', card: '', role: 'member', title: '' },
-    { group_id: 1026597174, user_id: 10003, nickname: '查理', card: '小查', role: 'owner', title: '群主' },
+    { group_id: 900001, user_id: 10001, nickname: 'Alice', card: '管理员Alice', role: 'admin', title: '管理', age: 20, phone_num: '13800000000' },
+    { group_id: 900001, user_id: 10002, nickname: 'Bob', card: '', role: 'member', title: '' },
+    { group_id: 900001, user_id: 10003, nickname: '查理', card: '小查', role: 'owner', title: '群主' },
   ]
   const client = fakeClient({
     get_group_list: groupRows,
     get_group_member_list: params => {
-      assert.ok(params.group_id === 1026597174 || params.group_id === 907416249)
+      assert.ok(params.group_id === 900001 || params.group_id === 907416249)
       return memberRows
     },
   }, calls)
   const runtime = makeRuntime(client)
 
-  const byName = await runtime.fetchContacts('group_members', { group: '绘理聊天屋', query: '管理', limit: 2 })
+  const byName = await runtime.fetchContacts('group_members', { group: '示例群甲', query: '管理', limit: 2 })
   assert.equal(byName.action, 'group_members')
-  assert.deepEqual(byName.group, { groupId: '1026597174', groupName: '绘理聊天屋' })
+  assert.deepEqual(byName.group, { groupId: '900001', groupName: '示例群甲' })
   assert.equal(byName.total, 1)
   assert.equal(byName.members[0].userId, '10001')
   assert.equal(byName.members[0].card, '管理员Alice')
@@ -119,7 +119,7 @@ test('group member lookup resolves group names and ids, filters and strips profi
   assert.equal(JSON.stringify(byName).includes('"age"'), false)
   assert.deepEqual(calls.map(call => call.action), ['get_group_list', 'get_group_member_list'])
 
-  const byId = await runtime.fetchContacts('group_members', { group: 'group:1026597174', query: '小查' })
+  const byId = await runtime.fetchContacts('group_members', { group: 'group:900001', query: '小查' })
   assert.equal(byId.total, 1)
   assert.equal(byId.members[0].role, 'owner')
   assert.equal(byId.members[0].card, '小查')
@@ -150,8 +150,8 @@ test('qq_contacts tool validates limits/groups and forwards read-only requests',
   const calls = []
   const client = fakeClient({
     get_friend_list: [{ user_id: 10001, nickname: 'Alice', remark: '' }],
-    get_group_list: [{ group_id: 1026597174, group_name: '绘理聊天屋', marker: true }],
-    get_group_member_list: [{ group_id: 1026597174, user_id: 10001, nickname: 'Alice', role: 'member' }],
+    get_group_list: [{ group_id: 900001, group_name: '示例群甲', marker: true }],
+    get_group_member_list: [{ group_id: 900001, user_id: 10001, nickname: 'Alice', role: 'member' }],
   }, calls)
   const runtime = makeRuntime(client)
   const tool = buildTools(runtime).find(candidate => candidate.name === 'qq_contacts')
@@ -163,12 +163,12 @@ test('qq_contacts tool validates limits/groups and forwards read-only requests',
   assert.equal(friends.friends[0].userId, '10001')
 
   const groups = await tool.execute({ action: 'groups' }, exec)
-  assert.equal(groups.groups[0].groupId, '1026597174')
+  assert.equal(groups.groups[0].groupId, '900001')
   assert.equal('marker' in groups.groups[0], false)
 
-  const members = await tool.execute({ action: 'group_members', group: 1026597174 }, exec)
+  const members = await tool.execute({ action: 'group_members', group: 900001 }, exec)
   assert.equal(members.action, 'group_members')
-  assert.equal(members.group.groupName, '绘理聊天屋')
+  assert.equal(members.group.groupName, '示例群甲')
   assert.equal(members.members[0].userId, '10001')
 
   await assert.rejects(tool.execute({ action: 'group_members' }, exec), /group must be a string/)

@@ -12,7 +12,7 @@ import {
 } from '../src/memory-auto-recall.js'
 
 const OWNER_ID = OWNER_QQ
-const GROUP_KEY = 'group:934084340'
+const GROUP_KEY = 'group:900003'
 const NOW = 1798285000000
 
 function record(overrides = {}) {

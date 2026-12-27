@@ -226,8 +226,8 @@ test('digest wakes also auto-recall; ordinary digests with no qualifying hit inj
     useStubStore(runtime, makeEmbedder())
     const digest = [
       '<qq-digest window_start="2026-12-26T19:00:00+08:00" window_end="2026-12-26T19:01:00+08:00" count="2">',
-      envelope('🤔', { chatKey: 'group:934084340', messageId: 'g1', addressed: false }),
-      envelope('多发表情包呀', { chatKey: 'group:934084340', messageId: 'g2', addressed: false }),
+      envelope('🤔', { chatKey: 'group:900003', messageId: 'g1', addressed: false }),
+      envelope('多发表情包呀', { chatKey: 'group:900003', messageId: 'g2', addressed: false }),
       '</qq-digest>',
     ].join('\n')
     await flush(runtime, { id: 'digest-hit', kind: 'digest', text: digest, createdAt: Date.now() })
@@ -236,7 +236,7 @@ test('digest wakes also auto-recall; ordinary digests with no qualifying hit inj
     assert.match(prompts[0].content[1].text, /<qq-auto-memory-recall/)
     assert.equal(runtime.lastAutoMemoryRecall.trigger, 'digest')
 
-    const plain = envelope('今天股票行情预测', { messageId: 'g3', chatKey: 'group:934084340', addressed: false })
+    const plain = envelope('今天股票行情预测', { messageId: 'g3', chatKey: 'group:900003', addressed: false })
     await flush(runtime, { id: 'digest-miss', kind: 'digest', text: `<qq-digest>${plain}</qq-digest>`, createdAt: Date.now() })
     assert.equal(prompts.length, 2)
     assert.equal(prompts[1].content.length, 1, 'a miss injects absolutely nothing')

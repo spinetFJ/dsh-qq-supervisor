@@ -37,7 +37,7 @@ async function withTempDir(fn) {
 function record(overrides = {}) {
   return {
     chatKey: 'group:900',
-    chatName: '绘理聊天屋',
+    chatName: '示例群甲',
     senderId: '20001',
     senderName: '小明',
     messageId: 'm1',
@@ -233,7 +233,7 @@ test('runtime archives every accepted inbound event, resolves old replies and ex
         post_type: 'message',
         message_type: 'group',
         group_id: 900,
-        group_name: '绘理聊天屋',
+        group_name: '示例群甲',
         user_id: 20001,
         message_id: 'old-1',
         time: 1_798_000_000,
@@ -285,7 +285,7 @@ test('runtime archives every accepted inbound event, resolves old replies and ex
       assert.equal(reply.total, 1)
       assert.equal(reply.messages[0].replyTo, 'old-1')
       assert.equal(reply.messages[0].replyExcerpt, `${oldText} [图片]`)
-      assert.equal(reply.messages[0].chatName, '绘理聊天屋')
+      assert.equal(reply.messages[0].chatName, '示例群甲')
       assert.ok(reply.messages[0].timeIso.endsWith('+08:00'))
 
       // Re-delivery is ignored by the seen set and cannot duplicate the row.
@@ -293,7 +293,7 @@ test('runtime archives every accepted inbound event, resolves old replies and ex
         post_type: 'message',
         message_type: 'group',
         group_id: 900,
-        group_name: '绘理聊天屋',
+        group_name: '示例群甲',
         user_id: 20001,
         message_id: 'old-1',
         time: 1_798_000_000,
@@ -392,7 +392,7 @@ test('optional startup backfill archives recent OneBot history including self bu
         },
       }
       await runtime.domain.table('chats').put('group:900', {
-        key: 'group:900', kind: 'group', id: '900', name: '绘理聊天屋', updatedAt: 2,
+        key: 'group:900', kind: 'group', id: '900', name: '示例群甲', updatedAt: 2,
       })
       await runtime.domain.table('chats').put('group:901', {
         key: 'group:901', kind: 'group', id: '901', name: '没有缓存的群', updatedAt: 1,
@@ -451,7 +451,7 @@ test('successful outgoing text and stickers enter the archive as self without re
     const runtime = makeRuntime(dir)
     try {
       await runtime.domain.table('chats').put('group:900', {
-        key: 'group:900', kind: 'group', id: '900', name: '绘理聊天屋', updatedAt: 1,
+        key: 'group:900', kind: 'group', id: '900', name: '示例群甲', updatedAt: 1,
       })
       const calls = []
       runtime.client = {
@@ -474,7 +474,7 @@ test('successful outgoing text and stickers enter the archive as self without re
       assert.equal(own.messages[0].senderId, '10000')
       assert.equal(own.messages[0].senderName, '铃')
       assert.equal(own.messages[0].isSelf, true)
-      assert.equal(own.messages[0].chatName, '绘理聊天屋')
+      assert.equal(own.messages[0].chatName, '示例群甲')
       assert.equal(own.messages[0].addressed, false)
       assert.ok(typeof own.messages[0].time === 'number' && own.messages[0].time > 0)
       assert.ok(own.messages[0].timeIso.endsWith('+08:00'))

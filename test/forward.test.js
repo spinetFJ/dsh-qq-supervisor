@@ -89,7 +89,7 @@ test('merged-forward placeholders carry the forward id into the inbound envelope
     post_type: 'message',
     message_type: 'private',
     user_id: Number(OWNER_QQ),
-    message_id: 358586436,
+    message_id: 800001,
     time: 1_700_000_000,
     sender: { user_id: Number(OWNER_QQ), nickname: '主人' },
     message: [{ type: 'forward', data: { id: '7722886777304744580' } }],
@@ -98,7 +98,7 @@ test('merged-forward placeholders carry the forward id into the inbound envelope
   assert.equal(record.text, '[合并转发 id=7722886777304744580]')
   const envelope = buildMessageEnvelope(record)
   assert.match(envelope, /\[合并转发 id=7722886777304744580\]/)
-  assert.match(envelope, /message_id="358586436"/)
+  assert.match(envelope, /message_id="800001"/)
 })
 
 test('get_msg forward segments and get_forward_msg response shapes are normalized', () => {

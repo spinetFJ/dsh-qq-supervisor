@@ -17,7 +17,7 @@ import { buildTools } from '../src/tools/index.js'
 
 const SELF = '200002'
 const OTHER = '20001'
-const GROUP = '934084340'
+const GROUP = '900003'
 const GROUP_NAME = '测试邀请群'
 const FLAG = '1798108717541013'
 const JUMP_URL = `mqqapi://group/invite_join?groupcode=${GROUP}&msgseq=${FLAG}&groupname=${encodeURIComponent(GROUP_NAME)}&senderuin=${OWNER_QQ}&receiveruin=${SELF}`
@@ -206,14 +206,14 @@ test('qun.invite json/xml cards yield groupcode, msgseq flag and groupname; plai
     joined: true,
     group: { groupId: GROUP, groupName: GROUP_NAME },
   })
-  assert.match(successText, /已自动接受群「测试邀请群」\(934084340\)的邀请并加入该群/)
+  assert.match(successText, /已自动接受群「测试邀请群」\(900003\)的邀请并加入该群/)
   const alreadyText = describeGroupInviteAutoResult(parsed, {
     status: 'confirmed',
     alreadyMember: true,
     joined: true,
     group: { groupId: GROUP, groupName: GROUP_NAME },
   })
-  assert.match(alreadyText, /已经在群「测试邀请群」\(934084340\)中/)
+  assert.match(alreadyText, /已经在群「测试邀请群」\(900003\)中/)
 })
 
 test('an owner private invite card auto-accepts, enriches the message and is deduplicated by message id', async () => {
@@ -241,8 +241,8 @@ test('an owner private invite card auto-accepts, enriches the message and is ded
       assert.equal(inbox[0].kind, 'immediate')
       assert.equal(inbox[0].interrupt, true)
       assert.match(inbox[0].text, /\[卡片\]/)
-      assert.match(inbox[0].text, /\[群邀请卡片\] 群「测试邀请群」\(934084340\)；msgseq\/flag=1798108717541013。/)
-      assert.match(inbox[0].text, /\[群邀请自动处理\] 已自动接受群「测试邀请群」\(934084340\)的邀请并加入该群/)
+      assert.match(inbox[0].text, /\[群邀请卡片\] 群「测试邀请群」\(900003\)；msgseq\/flag=1798108717541013。/)
+      assert.match(inbox[0].text, /\[群邀请自动处理\] 已自动接受群「测试邀请群」\(900003\)的邀请并加入该群/)
       assert.equal(runtime.pumpCalls, 1)
 
       const archived = runtime.historyStore.search({ query: '群邀请自动处理' })

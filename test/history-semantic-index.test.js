@@ -92,7 +92,7 @@ test('history index backfills all archived chats, returns full original text, an
       store.insert(record())
       store.insert(record({
         messageId: 'g1',
-        chatKey: 'group:934084340',
+        chatKey: 'group:900003',
         chatName: '测试群',
         senderId: OTHER,
         senderName: '群友',
@@ -145,7 +145,7 @@ test('history index backfills all archived chats, returns full original text, an
 
       const crossChat = await index.search({ query: '表情包', topK: 5 })
       assert.equal(crossChat.returned, 1)
-      assert.equal(crossChat.results[0].chat, 'group:934084340')
+      assert.equal(crossChat.results[0].chat, 'group:900003')
       assert.equal(crossChat.results[0].chatName, '测试群')
       assert.equal(crossChat.results[0].senderName, '群友')
 
