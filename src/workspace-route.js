@@ -5,6 +5,7 @@
  * runtime exposes one authenticated, same-origin route for the workspace:
  *
  *   GET  /qq-supervisor/workspace/state
+ *   GET  /qq-supervisor/workspace/setup-status
  *   GET  /qq-supervisor/workspace/file?path=<relative path>
  *   POST /qq-supervisor/workspace/file      { path, content, expectedRevision }
  *   POST /qq-supervisor/workspace/relocate  { path }
@@ -118,6 +119,15 @@ export function createWorkspaceHandler(runtime) {
           return
         }
         sendJson(res, 200, { ok: true, ...(await runtime.workspaceState()) })
+        return
+      }
+
+      if (suffix === 'setup-status') {
+        if (req.method !== 'GET') {
+          methodNotAllowed(res, 'GET')
+          return
+        }
+        sendJson(res, 200, { ok: true, ...(await runtime.setupStatus()) })
         return
       }
 

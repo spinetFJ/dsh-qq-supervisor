@@ -15,7 +15,7 @@ import { buildGroupMentionBody, takeGroupMentionContext } from './group-mention-
 import { publicAttachment } from './lib/attachment.js'
 import { parseChatKey } from './lib/keys.js'
 import { opaqueQqId, positiveNumericId } from './lib/qq-ids.js'
-import { passesAccess, resolveConfig } from './config.js'
+import { Config, passesAccess, resolveConfig } from './config.js'
 import { readMediaSource, resolveMediaRoot, saveMediaBytes, sniffImageType } from './media.js'
 import {
   filterContacts,
@@ -2174,6 +2174,69 @@ export class QQSupervisorRuntime {
 
   /** Current supervisor workspace and session (read-only). */
   async workspaceStatus() { return await this.workspaceService.workspaceStatus() }
+
+  /**
+   * Read-only aggregate for the settings page's setup-status panel (the
+   * owner-only GET /qq-supervisor/workspace/setup-status route). Every entry
+   * is best-effort: a failing subsystem degrades to { error } or null and
+   * never sinks the rest of the snapshot. Nothing here loads models, spawns
+   * workers, scans the workspace recursively (workspaceStatus, not
+   * workspaceState) or needs a QQ envelope (memeGallery/localDocs stay out;
+   * their status methods require an owner chat context HTTP cannot provide).
+   */
+  async setupStatus() {
+    const attempt = async read => {
+      try {
+        return await read()
+      } catch (error) {
+        return { error: String(error?.message ?? error) }
+      }
+    }
+    // liveFields is derived from the Config schema itself so the client's
+    // edit gating always matches what actually applies without a reload.
+    const liveFields = await attempt(() => Object.entries(Config.dict)
+      .filter(([, node]) => node?.meta?.volatile === true)
+      .map(([key]) => key))
+    const onebot = await attempt(() => this.client?.state ?? null)
+    const backlog = await attempt(() => this.backlog())
+    const workspace = await attempt(() => this.workspaceStatus())
+    const persona = await attempt(() => {
+      const active = this.effectivePersona()
+      return { id: active.id, name: active.name, custom: active.custom }
+    })
+    const worker = await attempt(() => ({
+      prewarmRunning: this.stickerSemanticPrewarm !== undefined,
+      workerCreated: this.stickerEmbeddingWorker !== undefined,
+      indexCreated: this.stickerSemantic !== undefined,
+    }))
+    const archive = await attempt(() => this.historyStore?.archiveStats?.() ?? null)
+    const historySemantic = await attempt(() => this.historySemanticStatus())
+    const memory = await attempt(() => this.memorySearchStatus())
+    const memeGallery = await attempt(() => ({ created: this.memeGallery !== undefined }))
+    const sessionId = await attempt(() => this.sessionId ?? null)
+    const reloadGuard = await attempt(() => ({
+      installed: this.offSelfReloadGuard !== undefined,
+      paused: this.reloadPaused === true,
+    }))
+    const notifierInstalled = await attempt(() => this.sessionCompletionNotifier !== undefined)
+    return compact({
+      liveFields,
+      onebot,
+      clientInitError: this.clientInitError,
+      sessionInitError: this.sessionInitError,
+      backlog,
+      workspace,
+      persona,
+      worker,
+      archive,
+      historySemantic,
+      memory,
+      memeGallery,
+      sessionId,
+      reloadGuard,
+      notifierInstalled,
+    })
+  }
 
   /**
    * Create a genuinely new, independent DSH workspace for the supervisor.
