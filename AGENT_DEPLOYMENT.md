@@ -183,7 +183,7 @@ DSH 的本地包在 profile 中登记，当前验证版本（DSH Desktop 0.3.0-r
 | `autoMemeRecallEnabled` / `autoMemeRecallTopK` / `autoMemeRecallMaxChars` / `autoMemeRecallTimeoutMs` | `true` / 2 / 1600 / 15000 | 正常 QQ 唤醒前只从当前聊天图梗库自动召回，注入独立 `<qq-auto-meme-recall>` 参考区块；不自动发图，超时/失败静默。默认 15s 覆盖共享 worker 冷启动/预热 |
 | `autoMemeRecallImageMinScore` / `autoMemeRecallTextMinScore` | `0.78` / `0.50` | 自动梗图召回的图-图/文-图匹配分门槛；文字匹配分含最多 0.12 的附件名/伴随文字名称匹配加分。手动 `qq_meme` 的 `min_similarity` 仍是原始余弦，默认不设门槛、只列候选。需重载 |
 | `remindMissingSend` | `true` | 即时设置：插件投递给总控的 QQ/通知轮次正常结束却没有成功发 QQ 时，发送一次中文系统提醒再唤醒补发；提醒轮不再触发。设置页「QQ 回复提醒」可关闭 |
-| `digestIntervalMs` / `digestAfterSendIntervalMs` / `digestMaxBytes` | 300000 / 60000 / 60000 | 群未 @ 消息的摘要节奏与单信封字节上限 |
+| `digestIntervalMs` / `digestAfterSendIntervalMs` / `digestMaxBytes` | 300000 / 30000 / 60000 | 群未 @ 消息的摘要节奏与单信封字节上限 |
 | `fileSendMaxBytes` / `fileSendTimeoutMs` | 100 MiB / 120000 | `qq_chat send_file` 上限 |
 | `historyFile` / `historyMaxMessages` / `historyBackfill` | DSH_HOME 下的 `qq-supervisor/history.sqlite` / 200 / true | 私聊与 QQ 历史 SQLite 归档；包含所有入站消息和已确认发送成功的出站消息 |
 | `localDocsDir` / `localDocsFiles` | `资料` / `[]`（本分发版） | 按需本地笔记索引的目录/额外文件；不进入系统提示。需要可改 `localDocsFiles: ["你的笔记.md"]` |

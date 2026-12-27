@@ -37,7 +37,7 @@ test('default operating and memory prompts are the Config defaults and render to
   }
   const text = buildPromptText(runtime)
   assert.ok(text.startsWith(DEFAULT_OPERATING_PROMPT))
-  assert.match(text, /当前设置：群聊摘要间隔约 10 分钟；用 qq_chat send 发出消息后，下一轮约 1 分钟后检查，未再发送则之后恢复 10 分钟；你的 DSH 会话 ID 是 supervisor-1。/)
+  assert.match(text, /当前设置：群聊摘要间隔约 10 分钟；用 qq_chat send 发出消息后，下一轮约 30 秒后检查，未再发送则之后恢复 10 分钟；你的 DSH 会话 ID 是 supervisor-1。/)
   assert.match(text, /发送风格硬闸默认关闭/, 'the per-turn core says the style gate is off by default')
   assert.match(text, /发送风格硬闸当前关闭：普通文字没有单条字数上限，也没有连续条数限制/)
   assert.match(text, /qq_toolkit/, 'the per-turn core points at the on-demand toolkit')

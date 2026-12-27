@@ -12,7 +12,7 @@ test('resolveConfig fills defaults without mutating the input', () => {
   assert.equal(config.transport, 'server')
   assert.equal(config.listenPort, 6200)
   assert.equal(config.digestIntervalMs, 300_000)
-  assert.equal(config.digestAfterSendIntervalMs, 60_000)
+  assert.equal(config.digestAfterSendIntervalMs, 30_000)
   assert.equal(config.pokeDebounceMs, 3_000)
   assert.equal(config.fileSendMaxBytes, 100 * 1024 * 1024)
   assert.equal(config.fileSendTimeoutMs, 120_000)

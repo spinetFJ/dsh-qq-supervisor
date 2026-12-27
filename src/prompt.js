@@ -50,13 +50,16 @@ export function buildPromptText(runtime) {
   let text = operating
   try {
     const normalMs = config.digestIntervalMs ?? 300_000
-    const afterSendMs = config.digestAfterSendIntervalMs ?? 60_000
+    const afterSendMs = config.digestAfterSendIntervalMs ?? 30_000
     const intervalMinutes = Math.max(1, Math.round(normalMs / 60_000))
-    const afterSendMinutes = Math.max(1, Math.round(Math.min(normalMs, afterSendMs) / 60_000))
+    const afterSendEffectiveMs = Math.min(normalMs, afterSendMs)
+    const afterSendText = afterSendEffectiveMs < 60_000
+      ? `约 ${Math.max(1, Math.round(afterSendEffectiveMs / 1000))} 秒`
+      : `约 ${Math.max(1, Math.round(afterSendEffectiveMs / 60_000))} 分钟`
     const styleStatus = styleGateEnabled
       ? `发送风格硬闸当前已启用：普通文字单条最多 ${styleMaxChars} 个计数字符，同一聊天连续文字上限 ${styleMaxConsecutiveText} 条（allow_long 只免长度）。`
       : '发送风格硬闸当前关闭：普通文字没有单条字数上限，也没有连续条数限制（allow_long 可省略）。'
-    text += `\n\n当前设置：群聊摘要间隔约 ${intervalMinutes} 分钟；用 qq_chat send 发出消息后，下一轮约 ${afterSendMinutes} 分钟后检查，未再发送则之后恢复 ${intervalMinutes} 分钟；你的 DSH 会话 ID 是 ${runtime.sessionId ?? '尚未初始化'}。${styleStatus}`
+    text += `\n\n当前设置：群聊摘要间隔约 ${intervalMinutes} 分钟；用 qq_chat send 发出消息后，下一轮${afterSendText}后检查，未再发送则之后恢复 ${intervalMinutes} 分钟；你的 DSH 会话 ID 是 ${runtime.sessionId ?? '尚未初始化'}。${styleStatus}`
     const memory = typeof runtime.memoryText === 'string' ? runtime.memoryText : ''
     const template = typeof config.memoryPrompt === 'string' ? config.memoryPrompt : DEFAULT_MEMORY_PROMPT
     if (template.trim().length > 0) {

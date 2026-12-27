@@ -38,7 +38,7 @@ export const DEFAULT_CONFIG = {
   provider: '',
   model: '',
   digestIntervalMs: 300_000,
-  digestAfterSendIntervalMs: 60_000,
+  digestAfterSendIntervalMs: 30_000,
   digestMaxBytes: 60_000,
   pokeDebounceMs: 3_000,
   reactionSyncEnabled: true,
