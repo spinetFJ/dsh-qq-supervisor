@@ -254,8 +254,11 @@ export class QQSupervisorRuntime {
       try { agent = lookupService(this.ctx, 'agents')?.get?.(this.sessionId) } catch { /* treat as unknown below */ }
       if (agent?.status === 'running') return 'supervisor-agent-running'
       try {
-        const pending = agent?.inbox?.hasPending
-        if (pending === true || (typeof pending === 'function' && pending.call(agent.inbox) === true)) return 'supervisor-queue-pending'
+        // 0.4's public Inbox contract exposes the two pending queues;
+        // hasPending is an implementation detail, not part of the contract.
+        const inbox = agent?.inbox
+        const pending = (inbox?.nextTurn?.length ?? 0) + (inbox?.nextStep?.length ?? 0) > 0
+        if (pending) return 'supervisor-queue-pending'
       } catch { /* an unavailable inbox check must not prove idleness */ }
       if (this.trackedPrompts.size > 0) return 'prompts-awaiting-claim'
     }
@@ -576,7 +579,12 @@ export class QQSupervisorRuntime {
     // Existing persona-mirror / sticker-relocation behavior stays unconditional
     // (both are internally deduplicated), matching the previous subscription.
     // The mirror task is tracked so stop() can drain it before teardown.
-    const mirror = Promise.resolve(this.syncPersonaMirror())
+    // Chain onto any in-flight mirror so volatileMirrorTask always represents
+    // ALL pending mirror work; concurrent atomic renames otherwise race
+    // teardown (ENOTEMPTY when a late rename lands during temp-dir removal).
+    const mirror = (this.volatileMirrorTask ?? Promise.resolve())
+      .catch(() => {})
+      .then(() => this.syncPersonaMirror())
       .catch(error => this.log('warn', `persona mirror sync failed: ${String(error?.message ?? error)}`))
     this.volatileMirrorTask = mirror
     void mirror.finally(() => {

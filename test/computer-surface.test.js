@@ -157,6 +157,24 @@ test('text slimming for retained tools preserves all schema constraints, propert
   assert.equal(cua.description, LIVE_TOOL_ORIGINALS_V1.cua_run_code.description, 'CUA no longer needs a toolkit pointer because the supervisor never receives it')
 })
 
+test('schedule target overrides describe the 0.4 caller-workspace semantics', () => {
+  for (const name of ['schedule_create', 'schedule_edit']) {
+    const original = LIVE_TOOL_ORIGINALS_V1[name]
+    const slim = applyToolSurfaceSlimming({
+      name,
+      description: original.description,
+      parameters: original.parameters,
+      execute: async () => ({ ok: true }),
+    })
+    const target = slim.parameters.properties.target.description
+    assert.match(target, /caller's workspace/, `${name} target names the caller's workspace`)
+    assert.match(target, /composed preset/, `${name} target names the composed preset`)
+    assert.match(target, /cwd when/, `${name} target keeps the cwd fallback for workspace-less callers`)
+    assert.doesNotMatch(target, /current cwd\/preset/, `${name} drops the 0.3 cwd/preset wording`)
+    assert.equal(original.parameters.properties.target.description.includes("caller's workspace"), false, 'the frozen original is not mutated')
+  }
+})
+
 test('supervisor-only overlay hides CUA tools, keeps other tools slimmed, leaves other agents untouched, and restores safely', () => {
   class FakeTools {
     constructor(definitions) {

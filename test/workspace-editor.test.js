@@ -150,57 +150,80 @@ function makeSupervisorAgent(id, cwd) {
 
 /**
  * A small stand-in for DSH's Session controller + Workspace registry. It
- * enforces the real attachSession invariant: a session's stored header cwd
- * must equal the workspace path, which is why a workspace move needs a new
- * Session rather than only workingDirectory.set.
+ * models the 0.4 ownership rules: records carry defaultEnvironmentId (no
+ * path/status), environments.mainDirectory resolves it synchronously,
+ * resolveBySession answers per-session ownership, findByMainDirectory lists
+ * every registration for a directory, and attachSession does not validate
+ * cwd — a session owned by another workspace rejects with
+ * WORKSPACE_SESSION_OWNED while this workspace's own members re-attach
+ * idempotently. A workspace move still needs a new Session because ownership
+ * is fixed at attach time, not because of a cwd check.
  */
 function makeSessionWorkspaceServices(first) {
   const realFirst = path.resolve(first)
   const workspaces = new Map()
   const sessions = new Map()
+  const owners = new Map()
   const createdRequests = []
   const promptCalls = []
   const archivedSessionIds = []
   const archiveCalls = []
   const oldAgent = makeSupervisorAgent('supervisor-test', realFirst)
   sessions.set(oldAgent.id, oldAgent)
-  const oldWorkspace = {
-    id: 'workspace-first',
-    path: realFirst,
-    title: 'QQ 总控',
-    createdAt: '2026-01-01T00:00:00.000Z',
-    sessionIds: [oldAgent.id],
-    async setTitle(title) { this.title = title },
-    async attachSession(sessionId) {
-      if (this.sessionIds.includes(sessionId)) return
-      const session = sessions.get(sessionId)
-      assert.equal(session?.session?.header?.cwd, this.path)
-      this.sessionIds.unshift(sessionId)
-    },
+  let environmentSeq = 0
+  const mainDirectories = new Map()
+  const makeWorkspace = (id, dir, title, createdAt) => {
+    const environmentId = `env-${++environmentSeq}`
+    mainDirectories.set(environmentId, dir)
+    const workspace = {
+      id,
+      title,
+      createdAt,
+      defaultEnvironmentId: environmentId,
+      sessionIds: [],
+      async setTitle(next) { this.title = next },
+      async attachSession(sessionId) {
+        if (this.sessionIds.includes(sessionId)) return
+        const owner = owners.get(sessionId)
+        if (owner !== undefined && owner !== workspace) {
+          const error = new Error(`session ${sessionId} is owned by workspace ${owner.id}`)
+          error.code = 'WORKSPACE_SESSION_OWNED'
+          throw error
+        }
+        this.sessionIds.unshift(sessionId)
+        owners.set(sessionId, workspace)
+      },
+    }
+    return workspace
   }
+  const oldWorkspace = makeWorkspace('workspace-first', realFirst, 'QQ 总控', '2026-01-01T00:00:00.000Z')
+  oldWorkspace.sessionIds.push(oldAgent.id)
+  owners.set(oldAgent.id, oldWorkspace)
   workspaces.set(realFirst, oldWorkspace)
+  // 0.4 allows several registrations per main directory; keep every record
+  // in registration order so resolveByPath can return the first one.
+  const registrations = [oldWorkspace]
   const registry = {
     archivedSessionIds,
+    environments: {
+      mainDirectory(environmentId) { return mainDirectories.get(environmentId) },
+    },
+    resolveBySession(sessionId) { return owners.get(sessionId) },
+    findByMainDirectory(dir) {
+      return registrations.filter(workspace => registry.environments.mainDirectory(workspace.defaultEnvironmentId) === dir)
+    },
     async archiveSession(sessionId, options) {
       archiveCalls.push({ sessionId, options })
       if (!archivedSessionIds.includes(sessionId)) archivedSessionIds.push(sessionId)
     },
-    async resolveByPath(cwd) { return workspaces.get(cwd) },
+    async resolveByPath(cwd) {
+      return registrations.find(workspace => registry.environments.mainDirectory(workspace.defaultEnvironmentId) === cwd)
+    },
     async create(cwd, title) {
-      const workspace = {
-        id: `workspace-${workspaces.size + 1}`,
-        path: cwd,
-        title,
-        createdAt: new Date().toISOString(),
-        sessionIds: [],
-        async setTitle(next) { this.title = next },
-        async attachSession(sessionId) {
-          if (this.sessionIds.includes(sessionId)) return
-          const session = sessions.get(sessionId)
-          assert.equal(session?.session?.header?.cwd, this.path)
-          this.sessionIds.unshift(sessionId)
-        },
-      }
+      const existing = registrations.find(workspace => registry.environments.mainDirectory(workspace.defaultEnvironmentId) === cwd)
+      if (existing !== undefined) return existing
+      const workspace = makeWorkspace(`workspace-${registrations.length + 1}`, cwd, title, new Date().toISOString())
+      registrations.unshift(workspace)
       workspaces.set(cwd, workspace)
       return workspace
     },
@@ -208,7 +231,10 @@ function makeSessionWorkspaceServices(first) {
   const sessionController = {
     async create(request) {
       createdRequests.push(request)
-      const agent = makeSupervisorAgent(String(request.sessionId), request.cwd)
+      // The Host generates the session id when the request omits it; the fake
+      // must do the same or every created session collides on "undefined".
+      const id = request.sessionId !== undefined ? String(request.sessionId) : `session-created-${createdRequests.length}`
+      const agent = makeSupervisorAgent(id, request.cwd)
       sessions.set(agent.id, agent)
       return { sessionId: agent.id, agentPreset: request.agentPreset }
     },
@@ -229,6 +255,8 @@ function makeSessionWorkspaceServices(first) {
       sessionController,
     },
     workspaces,
+    registrations,
+    owners,
     sessions,
     createdRequests,
     promptCalls,
@@ -534,6 +562,7 @@ test('relocating to the same directory repairs a missing workspace binding with 
     // Simulate the state left by workspace migration through the old code:
     // files and workingDirectory are here, but the workspace accounts no session.
     env.oldWorkspace.sessionIds = []
+    env.owners.delete('supervisor-test')
     const { runtime } = makeRuntime(first, { services: env.services })
     const result = await runtime.relocateWorkspaceFromSettings(first)
     assert.equal(result.sessionRebound, true)
@@ -542,6 +571,75 @@ test('relocating to the same directory repairs a missing workspace binding with 
     assert.equal(runtime.sessionId, result.sessionId)
     assert.deepEqual(env.createdRequests.map(request => request.cwd), [first])
     assert.deepEqual(env.oldWorkspace.sessionIds, [result.sessionId])
+  })
+})
+
+test('same-directory relocation reuses the session when a second registration for the directory owns it', async () => {
+  await withTempDir(async dir => {
+    const first = await fs.realpath(dir)
+    const env = makeSessionWorkspaceServices(first)
+    // 0.4: several workspaces may share one main directory. resolveByPath
+    // returns the first registration, whose account does NOT contain the
+    // supervisor; ownership must still be found through resolveBySession.
+    const secondRegistration = await env.services.workspaceRegistry.create(first, '同目录的第二个工作区')
+    assert.equal(secondRegistration, env.oldWorkspace, 'create reuses the first registration for the same directory')
+    const extra = {
+      id: 'workspace-extra',
+      title: '同目录的第二个工作区',
+      defaultEnvironmentId: 'env-extra',
+      sessionIds: ['supervisor-test'],
+      async attachSession() {},
+    }
+    env.registrations.push(extra)
+    env.owners.set('supervisor-test', extra)
+    env.oldWorkspace.sessionIds = []
+    const registry = env.services.workspaceRegistry
+    const baseMainDirectory = registry.environments.mainDirectory
+    registry.environments.mainDirectory = environmentId => environmentId === 'env-extra' ? first : baseMainDirectory(environmentId)
+    const { runtime } = makeRuntime(first, { services: env.services })
+    const result = await runtime.relocateWorkspaceFromSettings(first)
+    assert.equal(result.reused, true, 'resolveBySession finds the owning registration even when resolveByPath misses it')
+    assert.equal(result.sessionId, 'supervisor-test')
+    assert.equal(env.createdRequests.length, 0)
+    const status = await runtime.workspaceStatus()
+    assert.equal(status.workspaceId, 'workspace-extra', 'workspaceStatus prefers the session\'s own workspace account')
+    assert.equal(status.title, '同目录的第二个工作区')
+  })
+})
+
+test('qq_workspace rejects a directory that already has any registration, not just the first', async () => {
+  await withTempDir(async dir => {
+    const first = path.join(dir, 'first')
+    const shared = path.join(dir, 'shared')
+    await fs.mkdir(first, { recursive: true })
+    await fs.mkdir(shared, { recursive: true })
+    const realFirst = await fs.realpath(first)
+    const realShared = await fs.realpath(shared)
+    const env = makeSessionWorkspaceServices(realFirst)
+    const { runtime } = makeRuntime(realFirst, { services: env.services })
+    const tool = buildTools(runtime).find(candidate => candidate.name === 'qq_workspace')
+    // Register two workspaces for one directory directly through the fake
+    // registry internals (0.4 permits this even though create() reuses).
+    const registry = env.services.workspaceRegistry
+    const firstRegistration = await registry.create(realShared, '共享目录甲')
+    const extra = {
+      id: 'workspace-shared-2',
+      title: '共享目录乙',
+      defaultEnvironmentId: 'env-shared-2',
+      sessionIds: [],
+      async attachSession() {},
+    }
+    env.registrations.push(extra)
+    const baseMainDirectory = registry.environments.mainDirectory
+    registry.environments.mainDirectory = environmentId => environmentId === 'env-shared-2' ? realShared : baseMainDirectory(environmentId)
+    assert.equal(registry.findByMainDirectory(realShared).length, 2)
+    await assert.rejects(
+      tool.execute({ path: realShared }, { agent: env.oldAgent }),
+      error => error.code === 'WORKSPACE_ALREADY_EXISTS'
+        && /已有一个从该目录启动的 DSH workspace/.test(error.message)
+        && error.workspaceId === firstRegistration.id,
+    )
+    assert.equal(registry.findByMainDirectory(realShared).length, 2, 'nothing was renamed, reused or replaced')
   })
 })
 
@@ -558,17 +656,32 @@ test('relocating copies the previous supervisor history into a session at the ta
     let forkCalls = 0
     let setupCalls = 0
     let released = 0
+    let disposedHandles = 0
+    const readRanges = []
     env.archivedSessionIds.push('already-archived')
+    // 0.4 cold observation: persistedEventCount marks the stored prefix; the
+    // deprecated events array also contains an in-memory interrupted-turn
+    // closer (seq 2) that must never become a fork boundary.
+    const storedEvents = [
+      { type: 'turn/start', seq: 0, time: 1, data: { turn: 1 } },
+      { type: 'turn/end', seq: 1, time: 2, data: { turn: 1, reason: { kind: 'completed' } } },
+    ]
     const sessionQuery = {
       async observeSession(sessionId) {
         assert.equal(sessionId, 'supervisor-test')
         return {
           header: { id: sessionId, agentPreset: 'qq-supervisor', cwd: realFirst },
+          persistedEventCount: 2,
+          cursor: 2,
           events: [
-            { type: 'turn/start', seq: 0, time: 1, data: { turn: 1 } },
-            { type: 'turn/end', seq: 1, time: 2, data: { turn: 1, reason: { kind: 'completed' } } },
+            ...storedEvents,
+            { type: 'turn/end', seq: 2, time: 3, data: { turn: 2, reason: { kind: 'interrupted' } } },
           ],
           data: {
+            async readEvents(from, to) {
+              readRanges.push([from, to])
+              return storedEvents.slice(from, to)
+            },
             async fork(childId, options) {
               forkCalls += 1
               forkedChildId = childId
@@ -600,10 +713,12 @@ test('relocating copies the previous supervisor history into a session at the ta
       },
     }
     env.services.agents.createFromData = async (data, options) => {
+      assert.equal(options.mode, undefined, '0.4 createFromData no longer takes mode')
+      assert.deepEqual(Object.keys(options).sort(), ['setup'], 'options carry only agentOptions/setup')
       const agent = makeSupervisorAgent(data.childId, data.meta.cwd)
       env.sessions.set(agent.id, agent)
       await options.setup?.(agent.ctx, agent)
-      return { agent, async dispose() {} }
+      return { agent, async dispose() { disposedHandles += 1 } }
     }
     const { runtime } = makeRuntime(realFirst, { services: { ...env.services, sessionQuery } })
     const result = await runtime.relocateWorkspaceFromSettings(realSecond)
@@ -613,6 +728,8 @@ test('relocating copies the previous supervisor history into a session at the ta
     assert.equal(forkCalls, 1)
     assert.equal(setupCalls, 1)
     assert.equal(released, 1)
+    assert.deepEqual(readRanges, [[0, 2]], 'only the stored prefix is read; the synthetic closer is excluded')
+    assert.equal(disposedHandles, 0, 'the createFromData handle owns the adopted agent and must not be disposed')
     assert.equal(env.createdRequests.length, 0)
     const forked = env.sessions.get(result.sessionId)
     assert.equal(forked.session.header.cwd, realSecond)

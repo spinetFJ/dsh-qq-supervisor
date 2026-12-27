@@ -81,9 +81,10 @@ export class SupervisorSessionService {
 
   /**
    * Create a fresh supervisor session in the current workspace root and make
-   * it the durable QQ target. DSH workspace membership is pinned to a
-   * session's immutable stored header cwd, so a workspace switch must create a
-   * session here rather than only calling workingDirectory.set on the old one.
+   * it the durable QQ target. On 0.4 DSH workspace ownership is fixed when a
+   * session is attached (account-based, not cwd-based), so a workspace switch
+   * must create a session here rather than only calling workingDirectory.set
+   * on the old one.
    */
   async createSupervisorSession() {
     const newId = randomUUID()
@@ -133,6 +134,16 @@ export class SupervisorSessionService {
    * session.fork endpoint does not accept a cwd. The source session is left
    * untouched as a backup in its original workspace.
    *
+   * This relocation path deliberately does NOT use controller.forkSession:
+   * that Host API attaches the child to the SOURCE session's workspace,
+   * while a workspace move must land the child in the new root's workspace.
+   *
+   * On 0.4 observation.events is deprecated and a cold read appends
+   * in-memory interrupted-turn closers beyond persistedEventCount; forking
+   * at such a synthetic boundary fails with INVALID_BOUNDARY. Read only the
+   * stored prefix through data.readEvents (async on 0.4) and pick the last
+   * stored turn/end as the boundary.
+   *
    * @param {string} sourceSessionId
    */
   async forkSupervisorSession(sourceSessionId) {
@@ -148,7 +159,9 @@ export class SupervisorSessionService {
       } catch { /* ignore lease cleanup errors */ }
     }
     try {
-      const events = Array.isArray(observation.events) ? observation.events : []
+      const endSeq = observation.persistedEventCount ?? observation.cursor + 1
+      const stored = await observation.data.readEvents(0, endSeq)
+      const events = Array.isArray(stored) ? stored : []
       let boundary
       for (let index = events.length - 1; index >= 0; index -= 1) {
         if (events[index]?.type === 'turn/end') {
@@ -192,8 +205,10 @@ export class SupervisorSessionService {
       if (typeof this.rt.ctx.agents?.createFromData !== 'function') {
         throw new Error('agents.createFromData is unavailable; cannot activate the copied history')
       }
+      // 0.4 ignores the old mode:'create' field; options carry only
+      // agentOptions/setup. The returned handle is the sole owner of the
+      // adopted agent — never dispose it here.
       const handle = await this.rt.ctx.agents.createFromData(data, {
-        mode: 'create',
         ...(agentOptions === undefined ? {} : { agentOptions }),
         ...(setup === undefined ? {} : { setup }),
       })

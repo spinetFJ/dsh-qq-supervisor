@@ -124,7 +124,9 @@ export class WorkspaceService {
    * Account the supervisor session in its Workspace so the DSH sidebar lists
    * it. sessionController.create({ cwd }) does not attach a session by itself;
    * only a create({ workspaceId }) request or an explicit attachSession does.
-   * attachSession validates the stored cwd and is idempotent.
+   * On 0.4 ownership is account-based (resolveBySession), attachSession no
+   * longer validates cwd, and re-attaching this workspace's own member is
+   * idempotent.
    */
   async ensureWorkspaceMembership(sessionId) {
     return await attachSessionToWorkspace(lookupService(this.rt.ctx, 'workspaceRegistry'), {
@@ -259,19 +261,26 @@ export class WorkspaceService {
     return { ...file, kind }
   }
 
-  /** Whether the active supervisor session is actually accounted by the DSH
-   * workspace for the current root (its stored header cwd matches). */
+  /** Whether the active supervisor session is actually accounted by a DSH
+   * workspace whose main directory is the current root. On 0.4 ownership is
+   * resolved per session (resolveBySession), because several workspaces may
+   * share one main directory and resolveByPath(root).sessionIds would miss
+   * members of the other registrations. Without a registry the immutable
+   * session header cwd remains the fallback. */
   async #sessionBelongsToWorkspace() {
     const sessionId = this.rt.sessionId
     if (typeof sessionId !== 'string' || sessionId.length === 0) return false
     const registry = lookupService(this.rt.ctx, 'workspaceRegistry')
-    if (registry !== undefined && typeof registry.resolveByPath === 'function') {
+    // 0.4: when the registry can answer per-session ownership, that answer is
+    // authoritative — no account means no membership (a same-directory repair
+    // must rebind). The header cwd fallback only applies without a registry.
+    if (registry !== undefined && typeof registry.resolveBySession === 'function') {
       try {
-        const workspace = await registry.resolveByPath(this.rt.workspaceRoot)
-        if (workspace !== undefined) {
-          return Array.isArray(workspace.sessionIds)
-            && workspace.sessionIds.some(id => String(id) === String(sessionId))
-        }
+        const owner = registry.resolveBySession(sessionId)
+        if (owner === undefined) return false
+        const main = registry.environments?.mainDirectory?.(owner.defaultEnvironmentId)
+        if (typeof main !== 'string' || main.length === 0) return false
+        return (await fs.realpath(main)) === (await fs.realpath(this.rt.workspaceRoot))
       } catch { /* fall through to the immutable session header */ }
     }
     const headerCwd = lookupService(this.rt.ctx, 'agents')?.get?.(sessionId)?.session?.header?.cwd
@@ -403,7 +412,13 @@ export class WorkspaceService {
   async workspaceStatus() {
     let workspace
     try {
-      workspace = await lookupService(this.rt.ctx, 'workspaceRegistry')?.resolveByPath?.(this.rt.workspaceRoot)
+      const registry = lookupService(this.rt.ctx, 'workspaceRegistry')
+      // 0.4: prefer the session's own workspace account; resolveByPath only
+      // sees the first registration for a shared main directory.
+      if (typeof registry?.resolveBySession === 'function' && typeof this.rt.sessionId === 'string' && this.rt.sessionId.length > 0) {
+        workspace = registry.resolveBySession(this.rt.sessionId)
+      }
+      if (workspace === undefined) workspace = await registry?.resolveByPath?.(this.rt.workspaceRoot)
     } catch { /* the current root and session are still useful without a registry lookup */ }
     return compact({
       root: this.rt.workspaceRoot,
@@ -418,8 +433,10 @@ export class WorkspaceService {
    *
    * This intentionally does not touch the supervisor's current workspace,
    * session, memory files or QQ routing. DSH identifies a workspace by its
-   * canonical directory, so an already-registered directory is rejected
-   * instead of being silently reused, renamed or replaced.
+   * canonical directory. 0.4 allows several workspaces to share one main
+   * directory, but Q-dsh keeps its one-workspace-per-directory product
+   * semantics: any registration already started from that directory is
+   * rejected instead of being silently reused, renamed or replaced.
    * @param {unknown} target
    * @param {unknown} title
    */
@@ -435,11 +452,20 @@ export class WorkspaceService {
     }
     const chosenTitle = title === undefined ? undefined : this.#normalizeWorkspaceTitle(title)
     const prepared = await this.#resolveWorkspaceDirectory(target, { create: true })
-    const existing = await registry.resolveByPath(prepared.nextRoot)
+    // findByMainDirectory returns every registration for the directory;
+    // resolveByPath would only report the first one. Fall back defensively
+    // when the registry predates findByMainDirectory.
+    let existing
+    if (typeof registry.findByMainDirectory === 'function') {
+      const matches = registry.findByMainDirectory(prepared.nextRoot)
+      existing = Array.isArray(matches) && matches.length > 0 ? matches[0] : undefined
+    } else {
+      existing = await registry.resolveByPath(prepared.nextRoot)
+    }
     if (existing !== undefined) {
       throw workspaceEditError(
         'WORKSPACE_ALREADY_EXISTS',
-        `"${prepared.nextRoot}" is already a DSH workspace titled "${existing.title}". Choose a different directory; qq_workspace never renames, reuses or replaces an existing workspace.`,
+        `已有一个从该目录启动的 DSH workspace（"${prepared.nextRoot}"，标题 "${existing.title}"）。请换一个目录；qq_workspace 不会改名、复用或替换已有 workspace。`,
         { workspaceId: existing.id, workspacePath: workspaceMainDirectory(registry, existing, undefined) },
       )
     }
@@ -470,10 +496,11 @@ export class WorkspaceService {
   /**
    * Move the supervisor workspace from the settings page. Files use the same
    * migration as qq_cd, but the DSH workspace binding cannot move with
-   * workingDirectory.set: Workspace accounting validates a session's immutable
-   * stored header cwd. Create and activate a fresh supervisor session in the
-   * new root so subsequent QQ messages land there, and leave the previous
-   * session (and its history) in the old workspace.
+   * workingDirectory.set: on 0.4 a session's workspace account is fixed at
+   * attach time (ownership is account-based, not cwd-based). Create and
+   * activate a fresh supervisor session in the new root so subsequent QQ
+   * messages land there, and leave the previous session (and its history) in
+   * the old workspace.
    * @param {unknown} target
    */
   async relocateWorkspaceFromSettings(target) {
@@ -597,10 +624,10 @@ export class WorkspaceService {
    * Change the supervisor session's working directory for DSH file/shell
    * tools. The plugin's MEMORY.md, PERSONA.md, media cache and sticker cache
    * automatically move with it. The new root is persisted for the next start.
-   * The session itself keeps the workspace it was created in, because DSH
-   * workspace accounting is keyed by the immutable stored header cwd; the
-   * settings-page relocation creates a fresh session when a true workspace
-   * switch is needed.
+   * The session itself keeps the workspace it was attached to: on 0.4 DSH
+   * workspace ownership is account-based and does not follow cwd changes;
+   * the settings-page relocation creates a fresh session when a true
+   * workspace switch is needed.
    * @param {any} agent
    * @param {string | undefined} target
    * @param {AbortSignal | undefined} signal

@@ -241,7 +241,7 @@ test('Q-dsh defers its own plugin-manager reload during an active turn and pause
   const agent = {
     id: 'supervisor-self',
     status: 'running',
-    inbox: { hasPending: false },
+    inbox: { nextTurn: [], nextStep: [] },
   }
   const agents = {
     get(id) { return id === agent.id ? agent : undefined },
@@ -300,7 +300,7 @@ test('Q-dsh defers its own plugin-manager reload during an active turn and pause
 
 test('Q-dsh treats a pending supervisor inbox/queue as busy until it clears', async () => {
   const manager = fakeManager()
-  const agent = { id: 'supervisor-self', status: 'idle', inbox: { hasPending: true } }
+  const agent = { id: 'supervisor-self', status: 'idle', inbox: { nextTurn: [{ id: 'queued-1' }], nextStep: [] } }
   const agents = {
     get(id) { return id === agent.id ? agent : undefined },
     currentInitiator() { return undefined },
@@ -338,7 +338,7 @@ test('Q-dsh treats a pending supervisor inbox/queue as busy until it clears', as
     const call = manager.setPluginEnabled(QQ_SUPERVISOR_ENTRY_ID, true)
     await delay(30)
     assert.equal(manager.calls.length, 0, 'queued DSH prompt blocks reload even if status is idle')
-    agent.inbox.hasPending = false
+    agent.inbox.nextTurn = []
     await domain.table('inbox').put(INBOX_KEY, { items: [{ id: 'pending-qq' }] })
     await delay(280)
     assert.equal(manager.calls.length, 0, 'pending Q-dsh inbox also blocks reload')
@@ -346,6 +346,54 @@ test('Q-dsh treats a pending supervisor inbox/queue as busy until it clears', as
     await call
     assert.equal(manager.calls.length, 1)
     assert.equal(runtime.lastSelfReloadGuard.outcome, 'queued')
+  } finally {
+    runtime.offSelfReloadGuard?.()
+  }
+})
+
+test('a pending next-step (steering) queue alone also blocks the self-reload', async () => {
+  const manager = fakeManager()
+  const agent = { id: 'supervisor-self', status: 'idle', inbox: { nextTurn: [], nextStep: [{ id: 'steer-1' }] } }
+  const agents = {
+    get(id) { return id === agent.id ? agent : undefined },
+    currentInitiator() { return undefined },
+  }
+  const tables = new Map()
+  const domain = {
+    table(name) {
+      if (!tables.has(name)) {
+        const map = new Map()
+        tables.set(name, { get: key => map.get(key), put: async (key, value) => { map.set(key, value) } })
+      }
+      return tables.get(name)
+    },
+  }
+  let runtime
+  const ctx = {
+    logger: { info() {}, warn() {}, error() {} },
+    get(name) {
+      if (name === 'pluginManager') return manager
+      if (name === 'agents') return agents
+      return undefined
+    },
+    on() { return () => {} },
+  }
+  manager.setPluginEnabled = async function (id, enabled) {
+    this.calls.push(['plugin', id, enabled, runtime.reloadPaused])
+    return { application: 'applied', changed: true }
+  }
+  runtime = new QQSupervisorRuntime(ctx, { cwd: process.cwd(), autoMemoryRecallEnabled: false })
+  runtime.sessionId = 'supervisor-self'
+  runtime.domain = domain
+  await domain.table('inbox').put(INBOX_KEY, { items: [] })
+  runtime.installSelfReloadGuard()
+  try {
+    const call = manager.setPluginEnabled(QQ_SUPERVISOR_ENTRY_ID, true)
+    await delay(30)
+    assert.equal(manager.calls.length, 0, 'a steering item in nextStep counts as pending work')
+    agent.inbox.nextStep = []
+    await call
+    assert.equal(manager.calls.length, 1)
   } finally {
     runtime.offSelfReloadGuard?.()
   }

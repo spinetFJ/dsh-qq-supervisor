@@ -1,11 +1,18 @@
 /**
  * Workspace registry helpers.
  *
- * DSH's sidebar lists sessions through Workspace accounting: a session created
- * with `sessionController.create({ cwd })` exists in the session store but is
- * not listed until its Workspace attaches it. These helpers are deliberately
- * registry-shape tolerant so the plugin still runs when no Workspace registry
- * is mounted.
+ * DSH 0.4 workspace model: a Workspace record has no `path`/`status()`; its
+ * main directory comes from `registry.environments.mainDirectory(record.
+ * defaultEnvironmentId)` (synchronous, resources[0].path). Session ownership
+ * is account-based, not cwd-based: `attachSession` no longer validates cwd,
+ * attaching a session owned by another workspace throws
+ * WORKSPACE_SESSION_OWNED, and re-attaching an already-owned session of this
+ * workspace is idempotent. Multiple workspaces may share one main directory;
+ * `resolveByPath` only matches the default environment's main directory and
+ * returns the first match in registration order. Q-dsh keeps its own
+ * one-workspace-per-main-directory product semantics on top of that.
+ * These helpers stay registry-shape tolerant so the plugin still runs when
+ * no Workspace registry is mounted.
  */
 
 import path from 'node:path'
@@ -23,6 +30,8 @@ export function workspaceTitleForPath(cwd) {
 
 /**
  * Resolve the Workspace owning `cwd`, creating it with `title` when absent.
+ * On 0.4 `create` keeps the same signature and reuses the first workspace
+ * registered for the same main directory.
  * @param {any} registry the DSH workspace registry, when available
  * @param {string} cwd fully qualified directory path
  * @param {string | undefined} title display title used only when creating; defaults to the directory name
@@ -39,9 +48,12 @@ export async function ensureWorkspace(registry, cwd, title) {
 /**
  * Account `sessionId` in the Workspace that owns `cwd`.
  *
- * The DSH `attachSession` method validates that the stored session cwd equals
- * the Workspace path and is idempotent, so calling this on every start also
- * repairs sessions created before this plugin learned to attach them.
+ * On 0.4 ownership is account-based: a session already resolved by
+ * `registry.resolveBySession` belongs to some workspace and counts as
+ * attached (calling attachSession again could throw WORKSPACE_SESSION_OWNED
+ * when another workspace owns it). Otherwise ensure the workspace for `cwd`
+ * and attach; `attachSession` is idempotent for this workspace's own members
+ * and no longer validates the stored cwd.
  *
  * @param {any} registry the DSH workspace registry, when available
  * @param {{ cwd: string, title?: string, sessionId: string, log?: (message: string) => void }} options
@@ -51,6 +63,7 @@ export async function attachSessionToWorkspace(registry, options) {
   const { cwd, title, sessionId, log } = options ?? {}
   if (!registry || typeof sessionId !== 'string' || sessionId.length === 0) return false
   try {
+    if (typeof registry.resolveBySession === 'function' && registry.resolveBySession(sessionId) !== undefined) return true
     const workspace = await ensureWorkspace(registry, cwd, title)
     if (!workspace || typeof workspace.attachSession !== 'function') return false
     await workspace.attachSession(sessionId)
@@ -62,16 +75,19 @@ export async function attachSessionToWorkspace(registry, options) {
 }
 
 /**
- * Read a workspace's main directory. On DSH 0.3 this is `workspace.path`;
- * this helper is the single read point reserved for the 0.4 removal of
- * Workspace.path (registry environments lookup), with `fallback` preserving
- * the original `workspace.path ?? fallback` behavior today.
+ * Read a workspace's main directory. On DSH 0.4 the record carries
+ * `defaultEnvironmentId` and the registry's environments service resolves it
+ * synchronously to resources[0].path; `Workspace.path` no longer exists.
+ * This helper is the single read point for that lookup, with `fallback`
+ * preserving the caller's directory when the registry cannot answer.
  * @param {any} registry the DSH workspace registry, when available
  * @param {any} workspace
  * @param {string} fallback
  */
 export function workspaceMainDirectory(registry, workspace, fallback) {
-  if (typeof workspace?.path === 'string' && workspace.path.length > 0) return workspace.path
-  const main = registry?.environments?.mainDirectory?.(workspace?.defaultEnvironmentId)
-  return typeof main === 'string' && main.length > 0 ? main : fallback
+  try {
+    const main = registry?.environments?.mainDirectory?.(workspace?.defaultEnvironmentId)
+    if (typeof main === 'string' && main.length > 0) return main
+  } catch { /* fall through to the caller's directory */ }
+  return fallback
 }

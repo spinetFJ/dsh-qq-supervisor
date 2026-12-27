@@ -96,11 +96,11 @@ const TOOL_PROPERTY_OVERRIDES = {
   schedule_create: {
     title: 'Task name ≤120 chars: action plus object; omit timing/status/ids/suffixes.',
     rrule: 'RFC 5545 subset: one DTSTART line + one RRULE line. Full syntax/time-zone rules: qq_toolkit path="tools/schedule_create".',
-    target: 'this_session | new_once | new; new sessions use current cwd/preset. Full behavior: qq_toolkit path="tools/schedule_create".',
+    target: 'this_session | new_once | new; new sessions start in the caller\'s workspace (its cwd when the caller has no workspace) with its composed preset. Full behavior: qq_toolkit path="tools/schedule_create".',
   },
   schedule_edit: {
     title: 'Task name ≤120 chars: action plus object; omit timing/status/ids/suffixes.',
-    target: 'Omit to retain destination/settings; new_once reserves another Session; same choices as schedule_create.',
+    target: 'Omit to retain destination/settings; new_once reserves another Session; new targets start in the caller\'s workspace (its cwd when unowned) with its composed preset; same choices as schedule_create.',
     active: 'false pauses; true resumes if a future occurrence exists; otherwise also provide new rrule.',
     expectedUpdatedAt: 'updatedAt from latest result; stale value returns schedule_conflict without changes.',
   },
