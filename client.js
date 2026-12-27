@@ -1239,9 +1239,13 @@ window.__ModuleLoader__.load({
       const rootValue = workspace && typeof workspace.root === 'string'
         ? workspace.root
         : record && typeof record.workspaceRoot === 'string' ? record.workspaceRoot : ''
-      const presetValue = persona && typeof persona.preset === 'string' && persona.preset.length > 0
-        ? persona.preset
-        : record && typeof record.personaPreset === 'string' && record.personaPreset.length > 0 ? record.personaPreset : null
+      // Host setupStatus sends persona { id, name, custom }; older payloads
+      // used preset/personaPreset. Accept all three.
+      const presetValue = persona && typeof persona.id === 'string' && persona.id.length > 0
+        ? persona.id
+        : persona && typeof persona.preset === 'string' && persona.preset.length > 0
+          ? persona.preset
+          : record && typeof record.personaPreset === 'string' && record.personaPreset.length > 0 ? record.personaPreset : null
       const messages = archive && typeof archive.messages === 'number' ? archive.messages : null
       return {
         known: record !== null,
@@ -2036,8 +2040,9 @@ window.__ModuleLoader__.load({
       const persona = payload && typeof payload.persona === 'object' && payload.persona !== null ? payload.persona : null
       const backlog = payload && typeof payload.backlog === 'object' && payload.backlog !== null ? payload.backlog : null
       const unknown = t('valueUnknown')
-      const presetId = persona && typeof persona.preset === 'string' ? persona.preset
-        : typeof ctx.value.personaPreset === 'string' ? ctx.value.personaPreset : 'default'
+      const presetId = persona && typeof persona.id === 'string' ? persona.id
+        : persona && typeof persona.preset === 'string' ? persona.preset
+          : typeof ctx.value.personaPreset === 'string' ? ctx.value.personaPreset : 'default'
       const presetOption = PRESET_OPTIONS.find(option => option.id === presetId)
       const workerText = worker === null
         ? unknown
