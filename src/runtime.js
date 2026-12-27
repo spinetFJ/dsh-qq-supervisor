@@ -114,7 +114,9 @@ import {
   completionFromEvents,
   isOrdinarySessionAgent,
 } from './session-notifications.js'
-import { attachSessionToWorkspace, ensureWorkspace, workspaceTitleForPath } from './lib/workspace.js'
+import { attachSessionToWorkspace, ensureWorkspace, workspaceMainDirectory, workspaceTitleForPath } from './dsh/workspace.js'
+import { lookupService } from './dsh/services.js'
+import { DSH_EVENTS, subscribe } from './dsh/events.js'
 
 const SEEN_LIMIT = 2000
 const MEMORY_REFRESH_BYTES = 4 * 1024 * 1024
@@ -311,7 +313,7 @@ export class QQSupervisorRuntime {
     if (this.sessionId !== undefined) {
       if (Number.isSafeInteger(this.currentQqTurn)) return 'supervisor-turn-active'
       let agent
-      try { agent = this.ctx.get?.('agents')?.get?.(this.sessionId) } catch { /* treat as unknown below */ }
+      try { agent = lookupService(this.ctx, 'agents')?.get?.(this.sessionId) } catch { /* treat as unknown below */ }
       if (agent?.status === 'running') return 'supervisor-agent-running'
       try {
         const pending = agent?.inbox?.hasPending
@@ -339,14 +341,14 @@ export class QQSupervisorRuntime {
    */
   installSelfReloadGuard() {
     if (this.offSelfReloadGuard !== undefined) return true
-    const manager = this.ctx.get?.('pluginManager')
+    const manager = lookupService(this.ctx, 'pluginManager')
     if (manager === null || manager === undefined || typeof manager.setPluginEnabled !== 'function') return false
     try {
       this.offSelfReloadGuard = installSupervisorSelfReloadGuard(manager, {
         isBusy: () => this.#selfReloadBusyReason(),
         isSelfCaller: () => {
           try {
-            const initiator = this.ctx.get?.('agents')?.currentInitiator?.()
+            const initiator = lookupService(this.ctx, 'agents')?.currentInitiator?.()
             return initiator !== undefined && this.sessionId !== undefined && String(initiator.id) === String(this.sessionId)
           } catch {
             return false
@@ -416,7 +418,7 @@ export class QQSupervisorRuntime {
       ctx: this.ctx,
       getSessionId: () => this.sessionId,
       getCurrentTurn: () => this.currentQqTurn,
-      getAgent: sessionId => this.ctx.get?.('agents')?.get?.(sessionId),
+      getAgent: sessionId => lookupService(this.ctx, 'agents')?.get?.(sessionId),
       recall: this.sendRecall,
       log: (level, message) => this.log(level, message),
     })
@@ -427,25 +429,25 @@ export class QQSupervisorRuntime {
       log: (level, message) => this.log(level, message),
     })
 
-    this.offAgentCreated = this.ctx.on('agent/created', payload => this.#onAgentCreated(payload))
-    this.offAgentDisposed = this.ctx.on('agent/disposed', payload => this.#onAgentDisposed(payload))
+    this.offAgentCreated = subscribe(this.ctx, DSH_EVENTS.agentCreated, payload => this.#onAgentCreated(payload))
+    this.offAgentDisposed = subscribe(this.ctx, DSH_EVENTS.agentDisposed, payload => this.#onAgentDisposed(payload))
     this.#installSessionCompletionNotifications()
-    this.offAgentStatus = this.ctx.on('agent/status', ({ agent, status }) => {
+    this.offAgentStatus = subscribe(this.ctx, DSH_EVENTS.agentStatus, ({ agent, status }) => {
       this.observeAgentStatus(agent, status)
     }, { global: true })
-    this.offAgentInboxClaimed = this.ctx.on('agent/inbox/claimed', payload => {
+    this.offAgentInboxClaimed = subscribe(this.ctx, DSH_EVENTS.agentInboxClaimed, payload => {
       this.observeAgentInboxClaimed(payload)
     }, { global: true })
-    this.offAgentInboxDiscarded = this.ctx.on('agent/inbox/discarded', payload => {
+    this.offAgentInboxDiscarded = subscribe(this.ctx, DSH_EVENTS.agentInboxDiscarded, payload => {
       this.observeAgentInboxDiscarded(payload)
     }, { global: true })
-    this.offSessionEvent = this.ctx.on('session/event', (session, event) => {
+    this.offSessionEvent = subscribe(this.ctx, DSH_EVENTS.sessionEvent, (session, event) => {
       const reminder = this.observeSessionEvent(session, event)
       if (reminder !== undefined) {
         void reminder.catch(error => this.log('warn', `missing-send reminder scheduling failed: ${String(error?.message ?? error)}`))
       }
     }, { global: true })
-    this.offVolatileUpdate = this.ctx.on('loader/volatile-update', () => {
+    this.offVolatileUpdate = subscribe(this.ctx, DSH_EVENTS.loaderVolatileUpdate, () => {
       void this.syncPersonaMirror()
       this.#scheduleStickerRelocation()
     })
@@ -626,7 +628,7 @@ export class QQSupervisorRuntime {
    */
   installComputerUseGuard() {
     if (this.offToolGuard !== undefined) return
-    const tools = this.ctx.get?.('tools') ?? this.ctx.tools
+    const tools = lookupService(this.ctx, 'tools')
     if (typeof tools?.guard !== 'function') return
     this.offToolGuard = tools.guard(execution => cuaDisabledDenial(execution, {
       sessionId: this.sessionId,
@@ -637,7 +639,7 @@ export class QQSupervisorRuntime {
     if (this.config.sessionCompletionNotify !== true) return
     this.sessionCompletionNotifier = new SessionCompletionNotifier({
       quietMs: this.config.sessionCompletionQuietMs,
-      getAgent: id => (this.ctx.get?.('agents') ?? this.ctx.agents)?.get?.(id),
+      getAgent: id => lookupService(this.ctx, 'agents')?.get?.(id),
       collect: agent => this.collectSessionCompletion(agent),
       notify: async completions => {
         const notice = buildSessionCompletionNotice(completions)
@@ -832,7 +834,7 @@ export class QQSupervisorRuntime {
     if (this.selfCompactionPending) {
       return { status: 'already_scheduled', sessionId: target, when: 'after_current_turn', message: 'a self-compaction is already scheduled for the end of the current turn' }
     }
-    const agents = this.ctx.get?.('agents') ?? this.ctx.agents
+    const agents = lookupService(this.ctx, 'agents')
     const agent = agents?.get?.(this.sessionId)
     if (agent === undefined || agent === null) throw new Error('the live supervisor agent is unavailable; cannot schedule compaction')
     const access = this.#selfCompactionAccess(agent)
@@ -853,13 +855,13 @@ export class QQSupervisorRuntime {
 
   /** @param {any} agent */
   #selfCompactionAccess(agent) {
-    const commands = this.ctx.get?.('commands') ?? this.ctx.commands
+    const commands = lookupService(this.ctx, 'commands')
     let commandAvailable = false
     try {
       commandAvailable = typeof commands?.execute === 'function'
         && (typeof commands.find !== 'function' || commands.find(agent, 'compact') !== undefined)
     } catch { /* the direct compaction service below is still usable */ }
-    const compaction = agent?.ctx?.get?.('compaction') ?? this.ctx.get?.('compaction')
+    const compaction = (agent?.ctx ? lookupService(agent.ctx, 'compaction') : undefined) ?? lookupService(this.ctx, 'compaction')
     return {
       commands,
       hasCommand: commandAvailable,
@@ -986,7 +988,7 @@ export class QQSupervisorRuntime {
   /** @param {any} session */
   #sessionCompletionTitle(session) {
     try {
-      const service = this.ctx.get?.('sessionProjections') ?? this.ctx.sessionProjections
+      const service = lookupService(this.ctx, 'sessionProjections')
       const value = service?.getProjections?.(session, ['title'])?.values?.title
       if (typeof value === 'string' && value.trim().length > 0) return value.trim()
       if (value !== null && typeof value === 'object' && typeof value.title === 'string' && value.title.trim().length > 0) {
@@ -1098,7 +1100,7 @@ export class QQSupervisorRuntime {
 
   /** Expose the workspace panel's owner-only API on the Web GUI's HTTP carrier. */
   #installWorkspaceRoute() {
-    const web = this.ctx.get?.('webServer')
+    const web = lookupService(this.ctx, 'webServer')
     if (web === undefined || typeof web.register !== 'function') return
     try {
       const dispose = web.register({
@@ -1161,7 +1163,7 @@ export class QQSupervisorRuntime {
     await this.syncPersonaMirror(true)
     await this.refreshMemory()
     try {
-      await ensureWorkspace(this.ctx.get?.('workspaceRegistry'), this.workspaceRoot)
+      await ensureWorkspace(lookupService(this.ctx, 'workspaceRegistry'), this.workspaceRoot)
     } catch (error) {
       this.log('warn', `workspace registration skipped: ${String(error?.message ?? error)}`)
     }
@@ -1174,7 +1176,7 @@ export class QQSupervisorRuntime {
    * attachSession validates the stored cwd and is idempotent.
    */
   async #ensureWorkspaceMembership(sessionId) {
-    return await attachSessionToWorkspace(this.ctx.get?.('workspaceRegistry'), {
+    return await attachSessionToWorkspace(lookupService(this.ctx, 'workspaceRegistry'), {
       cwd: this.workspaceRoot,
       sessionId,
       log: message => this.log('warn', message),
@@ -1203,7 +1205,7 @@ export class QQSupervisorRuntime {
         throw new Error(`cannot resolve supervisor session ${id}: ${code ?? found?.error?.message ?? 'unknown error'}`)
       }
       // A session may have been archived; try to bring it back before giving up.
-      const registry = this.ctx.get?.('workspaceRegistry')
+      const registry = lookupService(this.ctx, 'workspaceRegistry')
       if (registry?.archivedSessionIds?.includes?.(id)) {
         try {
           await registry.unarchiveSession(id)
@@ -1264,7 +1266,7 @@ export class QQSupervisorRuntime {
     this.#attachAgent(agent)
     this.sessionInitError = undefined
     const attached = await this.#ensureWorkspaceMembership(actual)
-    if (attached !== true && this.ctx.get?.('workspaceRegistry') !== undefined) {
+    if (attached !== true && lookupService(this.ctx, 'workspaceRegistry') !== undefined) {
       this.log('warn', `supervisor session ${actual} was created but could not be attached to workspace ${this.workspaceRoot}`)
     }
     await this.#ensureToolVisibility(agent)
@@ -1282,7 +1284,7 @@ export class QQSupervisorRuntime {
    * @param {string} sourceSessionId
    */
   async #forkSupervisorSession(sourceSessionId) {
-    const query = this.ctx.get?.('sessionQuery')
+    const query = lookupService(this.ctx, 'sessionQuery')
     if (query === undefined || typeof query.observeSession !== 'function') {
       throw new Error('sessionQuery is unavailable; cannot copy the previous supervisor history')
     }
@@ -1315,7 +1317,7 @@ export class QQSupervisorRuntime {
       let agentOptions
       const chosen = this.config.provider.length > 0 && this.config.model.length > 0
         ? { provider: this.config.provider, model: this.config.model }
-        : this.ctx.get?.('agentDefaultModel')?.currentSelection?.()
+        : lookupService(this.ctx, 'agentDefaultModel')?.currentSelection?.()
       if (typeof chosen?.provider === 'string' && typeof chosen?.model === 'string' && chosen.provider.length > 0 && chosen.model.length > 0) {
         agentOptions = {
           provider: chosen.provider,
@@ -1324,12 +1326,12 @@ export class QQSupervisorRuntime {
         }
       }
       let setup
-      const composer = this.ctx.get?.('sessionController')?.agents
+      const composer = lookupService(this.ctx, 'sessionController')?.agents
       if (composer !== undefined && typeof composer.composeAgent === 'function') {
         const composition = await composer.composeAgent(presetId)
         setup = composition.setup
       } else {
-        const presets = this.ctx.get?.('agentPresets')
+        const presets = lookupService(this.ctx, 'agentPresets')
         if (presets !== undefined && typeof presets.resolve === 'function' && typeof presets.mount === 'function') {
           const resolved = await presets.resolve(presetId)
           setup = async (agentCtx) => { await presets.mount(agentCtx, resolved.id) }
@@ -1358,12 +1360,12 @@ export class QQSupervisorRuntime {
    * @param {string | undefined} previousSessionId
    */
   async #archiveSupersededSupervisorSessions(previousSessionId) {
-    const registry = this.ctx.get?.('workspaceRegistry')
+    const registry = lookupService(this.ctx, 'workspaceRegistry')
     if (registry === undefined || typeof registry.archiveSession !== 'function') return { archived: [], errors: [] }
     const archivedIds = new Set(Array.isArray(registry.archivedSessionIds) ? registry.archivedSessionIds : [])
     const candidates = new Set()
     if (typeof previousSessionId === 'string' && previousSessionId.length > 0) candidates.add(previousSessionId)
-    const query = this.ctx.get?.('sessionQuery')
+    const query = lookupService(this.ctx, 'sessionQuery')
     if (query !== undefined && typeof query.listSessions === 'function') {
       try {
         const records = await query.listSessions()
@@ -1405,7 +1407,7 @@ export class QQSupervisorRuntime {
    */
   async #ensureToolVisibility(agent) {
     const names = [...this.tools.map(tool => tool.name), ...SUPERVISOR_NATIVE_TOOL_NAMES]
-      .filter(name => name !== 'read_image' || this.ctx.get?.('attachments') !== undefined)
+      .filter(name => name !== 'read_image' || lookupService(this.ctx, 'attachments') !== undefined)
     const missing = () => {
       try {
         const visible = new Set(agent.ctx.tools.getAll(agent).map(tool => tool.name))
@@ -1420,7 +1422,7 @@ export class QQSupervisorRuntime {
       this.log('warn', 'supervisor preset is stale for new tools but a turn is running; they will appear after a restart')
       return
     }
-    const presets = this.ctx.get?.('agentPresets')
+    const presets = lookupService(this.ctx, 'agentPresets')
     if (!presets || typeof presets.recompose !== 'function') return
     try {
       const dispose = this.attachments.get(agent)
@@ -1442,7 +1444,7 @@ export class QQSupervisorRuntime {
   }
 
   async #applySupervisorDefaults(agent) {
-    const presets = this.ctx.get?.('permissionPresets')
+    const presets = lookupService(this.ctx, 'permissionPresets')
     if (presets && typeof presets.set === 'function') {
       try {
         const names = presets.names ?? (presets.catalog?.().options?.map?.(option => option.value) ?? [])
@@ -1477,7 +1479,7 @@ export class QQSupervisorRuntime {
     if (this.config.provider.length === 0 || this.config.model.length === 0) return
     const selected = { provider: this.config.provider, model: this.config.model }
     try {
-      const llm = this.ctx.get?.('llm')
+      const llm = lookupService(this.ctx, 'llm')
       if (typeof llm?.resolveCallConfig === 'function') await llm.resolveCallConfig(selected)
       if (typeof agent.model?.select !== 'function') throw new Error('agent has no model selector')
       agent.model.select(selected)
@@ -1540,7 +1542,7 @@ export class QQSupervisorRuntime {
           retirement: 'QQ 总控插件已停用，其操作规则和总控工具不再适用。',
         })
         const offCuaPrompt = typeof agent.ctx.on === 'function'
-          ? agent.ctx.on('system-prompt/assemble', async (_assembly, context, next) => {
+          ? subscribe(agent.ctx, DSH_EVENTS.systemPromptAssemble, async (_assembly, context, next) => {
             const assembly = await next()
             return slimSupervisorPromptAssembly(assembly, context, agent)
           }, { prepend: true })
@@ -2146,7 +2148,7 @@ export class QQSupervisorRuntime {
         continue
       }
       try {
-        const live = this.ctx.get?.('agents')?.get?.(this.sessionId)
+        const live = lookupService(this.ctx, 'agents')?.get?.(this.sessionId)
         if (item.kind === 'immediate' && item.interrupt === true) {
           if (live?.status === 'running') {
             try {
@@ -2684,7 +2686,7 @@ export class QQSupervisorRuntime {
    *   agent?: any, signal?: AbortSignal }} input
    */
   async imageSearch(input = {}) {
-    const deepseekAuth = this.ctx.get?.('deepseekAuth') ?? this.ctx.deepseekAuth
+    const deepseekAuth = lookupService(this.ctx, 'deepseekAuth')
     if (deepseekAuth === undefined || deepseekAuth === null || typeof deepseekAuth.authorize !== 'function') {
       throw new Error('DeepSeek image search is unavailable: this DSH profile has no deepseekAuth service. No request was sent.')
     }
@@ -2715,7 +2717,7 @@ export class QQSupervisorRuntime {
     try {
       route = input.agent?.model?.current?.()?.provider
       if (typeof route !== 'string' || route.length === 0) {
-        route = this.ctx.get?.('agents')?.currentInitiator?.()?.session?.requestContext?.()?.provider
+        route = lookupService(this.ctx, 'agents')?.currentInitiator?.()?.session?.requestContext?.()?.provider
       }
     } catch { /* route is optional; auto billing falls back to API key then account */ }
     const response = await fetchDeepSeekImageSearch({
@@ -3186,7 +3188,7 @@ export class QQSupervisorRuntime {
 
   /** Current working directory of the calling supervisor session. */
   #currentDirectory(agent) {
-    const service = this.ctx.get?.('workingDirectory') ?? agent?.ctx?.get?.('workingDirectory')
+    const service = lookupService(this.ctx, 'workingDirectory') ?? (agent?.ctx ? lookupService(agent.ctx, 'workingDirectory') : undefined)
     try {
       if (service !== undefined && typeof service.get === 'function' && agent?.session !== undefined) {
         const cwd = service.get(agent.session)
@@ -3314,7 +3316,7 @@ export class QQSupervisorRuntime {
   async #sessionBelongsToWorkspace() {
     const sessionId = this.sessionId
     if (typeof sessionId !== 'string' || sessionId.length === 0) return false
-    const registry = this.ctx.get?.('workspaceRegistry')
+    const registry = lookupService(this.ctx, 'workspaceRegistry')
     if (registry !== undefined && typeof registry.resolveByPath === 'function') {
       try {
         const workspace = await registry.resolveByPath(this.workspaceRoot)
@@ -3324,7 +3326,7 @@ export class QQSupervisorRuntime {
         }
       } catch { /* fall through to the immutable session header */ }
     }
-    const headerCwd = this.ctx.get?.('agents')?.get?.(sessionId)?.session?.header?.cwd
+    const headerCwd = lookupService(this.ctx, 'agents')?.get?.(sessionId)?.session?.header?.cwd
     if (typeof headerCwd !== 'string') return false
     try {
       return (await fs.realpath(headerCwd)) === (await fs.realpath(this.workspaceRoot))
@@ -3453,7 +3455,7 @@ export class QQSupervisorRuntime {
   async workspaceStatus() {
     let workspace
     try {
-      workspace = await this.ctx.get?.('workspaceRegistry')?.resolveByPath?.(this.workspaceRoot)
+      workspace = await lookupService(this.ctx, 'workspaceRegistry')?.resolveByPath?.(this.workspaceRoot)
     } catch { /* the current root and session are still useful without a registry lookup */ }
     return compact({
       root: this.workspaceRoot,
@@ -3475,7 +3477,7 @@ export class QQSupervisorRuntime {
    */
   async createWorkspace(target, title) {
     if (this.stopping) throw new Error('the QQ supervisor is stopping')
-    const registry = this.ctx.get?.('workspaceRegistry')
+    const registry = lookupService(this.ctx, 'workspaceRegistry')
     if (
       registry === undefined
       || typeof registry.resolveByPath !== 'function'
@@ -3490,7 +3492,7 @@ export class QQSupervisorRuntime {
       throw workspaceEditError(
         'WORKSPACE_ALREADY_EXISTS',
         `"${prepared.nextRoot}" is already a DSH workspace titled "${existing.title}". Choose a different directory; qq_workspace never renames, reuses or replaces an existing workspace.`,
-        { workspaceId: existing.id, workspacePath: existing.path },
+        { workspaceId: existing.id, workspacePath: workspaceMainDirectory(registry, existing, undefined) },
       )
     }
     let workspace
@@ -3509,7 +3511,7 @@ export class QQSupervisorRuntime {
       workspaceCreated: true,
       workspaceId: workspace.id,
       title: workspace.title,
-      path: workspace.path ?? prepared.nextRoot,
+      path: workspaceMainDirectory(registry, workspace, prepared.nextRoot),
       createdDirectory: prepared.created,
       // The supervisor stays exactly where it was; the new workspace is empty.
       supervisorWorkspaceRoot: this.workspaceRoot,
@@ -3546,7 +3548,7 @@ export class QQSupervisorRuntime {
           reused: true,
         }
       }
-      const oldAgent = this.ctx.get?.('agents')?.get?.(previousSessionId)
+      const oldAgent = lookupService(this.ctx, 'agents')?.get?.(previousSessionId)
       if (oldAgent?.status === 'running') {
         throw workspaceEditError('WORKSPACE_BUSY', 'the QQ supervisor is handling a turn; wait for it to finish before switching workspace')
       }
@@ -4968,7 +4970,7 @@ export class QQSupervisorRuntime {
    * @param {AbortSignal | undefined} signal
    */
   async changeWorkingDirectory(agent, target, signal) {
-    const service = this.ctx.get?.('workingDirectory') ?? agent?.ctx?.get?.('workingDirectory')
+    const service = lookupService(this.ctx, 'workingDirectory') ?? (agent?.ctx ? lookupService(agent.ctx, 'workingDirectory') : undefined)
     if (service === undefined || typeof service.get !== 'function' || typeof service.set !== 'function') {
       throw new Error('the DSH working-directory service is unavailable in this profile')
     }
@@ -5818,7 +5820,7 @@ export class QQSupervisorRuntime {
    * fields update in place in the Loader; the plugin is not remounted.
    */
   async #updatePluginConfig(patch) {
-    const editor = this.ctx.get?.('configEditor')
+    const editor = lookupService(this.ctx, 'configEditor')
     const entry = this.ctx.fiber?.entry
     if (editor === undefined || typeof editor.edit !== 'function' || entry === undefined) {
       throw new Error('persona settings cannot be saved: no config editor is available in this profile')

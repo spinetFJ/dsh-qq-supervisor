@@ -9,6 +9,7 @@
  */
 
 import { escapeXmlAttr, escapeXmlText, clipUtf8 } from './lib/text.js'
+import { DSH_EVENTS, subscribe } from './dsh/events.js'
 
 export class ApprovalRelay {
   /**
@@ -28,8 +29,8 @@ export class ApprovalRelay {
 
   install() {
     this.disposed = false
-    this.offApproval = this.ctx.on('approval/request', (request, next) => this.#handleApproval(request, next), { prepend: true })
-    this.offQuestion = this.ctx.on('user-questions/request', (request, next) => this.#handleQuestion(request, next), { prepend: true })
+    this.offApproval = subscribe(this.ctx, DSH_EVENTS.approvalRequest, (request, next) => this.#handleApproval(request, next), { prepend: true })
+    this.offQuestion = subscribe(this.ctx, DSH_EVENTS.userQuestionsRequest, (request, next) => this.#handleQuestion(request, next), { prepend: true })
   }
 
   dispose() {

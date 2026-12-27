@@ -132,15 +132,4 @@ export function sessionTitle(row) {
   return ''
 }
 
-/**
- * Get a configurable service without making it a hard injection.
- * @param {any} ctx
- * @param {string} name
- */
-export function optionalService(ctx, name) {
-  try {
-    return typeof ctx.get === 'function' ? ctx.get(name) : ctx[name]
-  } catch {
-    return undefined
-  }
-}
+export { optionalService } from '../dsh/services.js'

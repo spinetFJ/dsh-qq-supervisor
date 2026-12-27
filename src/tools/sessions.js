@@ -3,7 +3,8 @@
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { clipUtf8 } from '../lib/text.js'
-import { ensureWorkspace } from '../lib/workspace.js'
+import { ensureWorkspace } from '../dsh/workspace.js'
+import { forkSession } from '../dsh/sessions.js'
 import {
   defineRuntimeTool,
   intArg,
@@ -302,7 +303,7 @@ export function buildSessionsTool(runtime) {
               if (args.origin !== 'side') throw new Error('origin must be "side" when provided')
               request.origin = 'side'
             }
-            const forked = await controller.fork(request)
+            const forked = await forkSession(controller, request)
             return { sessionId: String(forked.sessionId) }
           }
             case 'select_model': {

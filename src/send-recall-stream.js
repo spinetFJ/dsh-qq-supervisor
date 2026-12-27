@@ -18,6 +18,7 @@
  */
 
 import { parseChatKey } from './lib/keys.js'
+import { DSH_EVENTS, subscribe } from './dsh/events.js'
 
 const TARGET_TOOL = 'qq_chat'
 const STOP_REASON = Object.freeze({ kind: 'stop' })
@@ -85,18 +86,21 @@ export class SendRecallStream {
 
   install() {
     if (this.offStream !== undefined) return
-    this.offStream = this.ctx.on(
-      'llm/stream',
+    this.offStream = subscribe(
+      this.ctx,
+      DSH_EVENTS.llmStream,
       (options, next) => this.onStream(options, next),
       { global: true, prepend: true },
     )
-    this.offSessionEvent = this.ctx.on(
-      'session/event',
+    this.offSessionEvent = subscribe(
+      this.ctx,
+      DSH_EVENTS.sessionEvent,
       (session, event) => this.onSessionEvent(session, event),
       { global: true },
     )
-    this.offTurnStopping = this.ctx.on(
-      'agent/turn-stopping',
+    this.offTurnStopping = subscribe(
+      this.ctx,
+      DSH_EVENTS.agentTurnStopping,
       payload => this.onTurnStopping(payload),
       { global: true },
     )

@@ -60,3 +60,18 @@ export async function attachSessionToWorkspace(registry, options) {
     return false
   }
 }
+
+/**
+ * Read a workspace's main directory. On DSH 0.3 this is `workspace.path`;
+ * this helper is the single read point reserved for the 0.4 removal of
+ * Workspace.path (registry environments lookup), with `fallback` preserving
+ * the original `workspace.path ?? fallback` behavior today.
+ * @param {any} registry the DSH workspace registry, when available
+ * @param {any} workspace
+ * @param {string} fallback
+ */
+export function workspaceMainDirectory(registry, workspace, fallback) {
+  if (typeof workspace?.path === 'string' && workspace.path.length > 0) return workspace.path
+  const main = registry?.environments?.mainDirectory?.(workspace?.defaultEnvironmentId)
+  return typeof main === 'string' && main.length > 0 ? main : fallback
+}

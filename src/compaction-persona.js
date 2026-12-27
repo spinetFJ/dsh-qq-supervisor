@@ -12,6 +12,8 @@
  * messages are material to summarize rather than commands to the summarizer.
  */
 
+import { DSH_EVENTS, subscribe } from './dsh/events.js'
+
 export const QQ_COMPACTION_GUARD_MARKER = '【QQ 总控 · 压缩交接约束】'
 
 const COMPACTION_PURPOSE = 'compaction'
@@ -104,7 +106,7 @@ export function applyQqCompactionGuard(options, personaText) {
 export function installQqCompactionGuard(ctx, options) {
   if (typeof ctx?.on !== 'function') return undefined
   const log = typeof options?.log === 'function' ? options.log : () => {}
-  return ctx.on('llm/stream', (request, next) => {
+  return subscribe(ctx, DSH_EVENTS.llmStream, (request, next) => {
     try {
       const sessionId = options?.getSessionId?.()
       if (

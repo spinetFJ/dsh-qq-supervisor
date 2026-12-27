@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import { attachSessionToWorkspace, ensureWorkspace, workspaceTitleForPath } from '../src/lib/workspace.js'
+import { attachSessionToWorkspace, ensureWorkspace, workspaceTitleForPath } from '../src/dsh/workspace.js'
 
 function fakeRegistry({ existing } = {}) {
   const calls = { resolve: [], create: [], attach: [] }
