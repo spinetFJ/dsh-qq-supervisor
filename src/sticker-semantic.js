@@ -124,6 +124,14 @@ export class StickerEmbeddingWorker {
   async #ensureChild() {
     if (this.child !== undefined) return this.child
     if (this.stopping) throw new Error('sticker embedding worker is stopping')
+    // Test safety: under the Node test runner every test child process carries
+    // NODE_TEST_CONTEXT. The full suite must never load the real multi-GB GPU
+    // model (parallel workers exhausted the GPU and crashed the host). A test
+    // that deliberately exercises the real spawn/kill path with a stand-in
+    // interpreter opts in explicitly via QQ_TEST_ALLOW_GPU=1.
+    if (process.env.NODE_TEST_CONTEXT !== undefined && process.env.QQ_TEST_ALLOW_GPU !== '1') {
+      throw new Error('sticker embedding worker spawn is blocked in test mode; set QQ_TEST_ALLOW_GPU=1 to opt in')
+    }
 
     const env = {
       ...process.env,

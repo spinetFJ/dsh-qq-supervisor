@@ -6,6 +6,11 @@ import path from 'node:path'
 
 import { StickerEmbeddingWorker } from '../src/sticker-semantic.js'
 
+// Explicit opt-in to the real spawn/kill path: this test uses the Node
+// executable as a stand-in "python" (no GPU model), so it is safe under the
+// test-mode worker guard.
+process.env.QQ_TEST_ALLOW_GPU = '1'
+
 // Uses the Node executable as a stand-in "python" running a script that stays
 // alive, so the test exercises the real spawn/kill/wait path without loading any
 // GPU model.

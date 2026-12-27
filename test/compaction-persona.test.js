@@ -1,16 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import fs from 'node:fs/promises'
-import os from 'node:os'
-import path from 'node:path'
 
 import {
   QQ_COMPACTION_GUARD_MARKER,
   applyQqCompactionGuard,
   installQqCompactionGuard,
 } from '../src/compaction-persona.js'
-import { QQSupervisorRuntime } from '../src/runtime.js'
-import { META_KEY } from '../src/state.js'
+import { makeExistingSupervisorRuntime, withTempDir } from './helpers/harness.js'
 
 const SESSION_ID = 'session-compaction-persona-test'
 const CURRENT_PERSONA = '你是铃，住在QQ里的鲸鱼娘，DSH的QQ总控。\n先办对再谈人设，不拿人设换质量。'
@@ -176,92 +172,35 @@ test('compaction middleware reads the live persona on each request and fails ope
   dispose()
 })
 
-function fakeDomain() {
-  const tables = new Map()
-  const table = name => {
-    if (!tables.has(name)) {
-      const map = new Map()
-      tables.set(name, {
-        get: key => map.get(key),
-        put: async (key, value) => { map.set(key, value) },
-        update: async (key, change) => {
-          const next = change(map.get(key))
-          map.set(key, next)
-          return next
-        },
-        entries: () => map.entries(),
-      })
-    }
-    return tables.get(name)
-  }
-  return { table, close: async () => {} }
-}
-
 test('runtime installs the compaction guard for its own supervisor session', async () => {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'qq-compaction-persona-runtime-'))
-  const agentId = 'session-compaction-runtime-test'
-  const agent = {
-    id: agentId,
-    status: 'idle',
-    session: { id: agentId, header: { id: agentId, cwd: dir } },
-    ctx: {
-      effect(run) { return run() },
-      tools: { register: () => () => {}, getAll: () => [] },
-      systemPrompt: { getSectionOrder: () => 0, section: () => () => {} },
-    },
-    model: { select() {} },
-  }
-  const domain = fakeDomain()
-  await domain.table('meta').put(META_KEY, { supervisorSessionId: agentId, createdAt: 1, seen: [] })
-  const services = {
-    storageDomain: { open: async () => domain },
-    sessionController: {
-      resolveAgent: async id => id === agentId ? { agent } : { error: { code: 'session/not-found' } },
-      rename: async () => {},
-      prompt: async () => ({ accepted: true }),
-      cancel: async () => {},
-    },
-    agents: { get: id => id === agentId ? agent : undefined },
-  }
-  const hooks = []
-  const ctx = {
-    ...services,
-    logger: { info() {}, warn() {}, error() {} },
-    on(event, listener, options) {
-      const hook = { event, listener, options, removed: false }
-      hooks.push(hook)
-      return () => { hook.removed = true }
-    },
-    get(name) { return services[name] },
-  }
-  const persona = '运行时当前人格：铃，QQ 总控。'
-  const runtime = new QQSupervisorRuntime(ctx, {
-    cwd: dir,
-    historyFile: path.join(dir, 'history.sqlite'),
-    transport: 'client',
-    wsUrl: '',
-    provider: 'deepseek-official',
-    model: 'deepseek-flash',
-    sessionCompletionNotify: false,
-    stickerEmbeddingEnabled: false,
-    personaPreset: 'custom',
-    personaPrompt: persona,
-  })
-  try {
-    await runtime.start()
-    assert.equal(runtime.sessionId, agentId)
-    const hook = hooks.filter(candidate => candidate.event === 'llm/stream').at(-1)
-    assert.ok(hook, 'runtime must install the global llm/stream guard')
-    assert.equal(hook.options?.global, true)
-    assert.equal(hook.options?.prepend, true)
-    const request = makeRequest({ sessionId: agentId })
-    assert.equal(hook.listener(request, () => 'downstream'), 'downstream')
-    assert.equal(request.messages.length, 4)
-    const guard = messageText(request.messages.at(-1))
-    assert.ok(guard.includes(persona), 'the runtime supplies its live custom persona')
-    assert.equal(applyQqCompactionGuard(request, persona), false, 'the installed guard is idempotent')
-  } finally {
-    await runtime.stop()
-    await fs.rm(dir, { recursive: true, force: true })
-  }
+  await withTempDir(async dir => {
+    const agentId = 'session-compaction-runtime-test'
+    const hooks = []
+    const persona = '运行时当前人格：铃，QQ 总控。'
+    const { runtime } = await makeExistingSupervisorRuntime({
+      dir,
+      agentId,
+      hooks,
+      config: {
+        personaPreset: 'custom',
+        personaPrompt: persona,
+      },
+    })
+    try {
+      await runtime.start()
+      assert.equal(runtime.sessionId, agentId)
+      const hook = hooks.filter(candidate => candidate.event === 'llm/stream').at(-1)
+      assert.ok(hook, 'runtime must install the global llm/stream guard')
+      assert.equal(hook.options?.global, true)
+      assert.equal(hook.options?.prepend, true)
+      const request = makeRequest({ sessionId: agentId })
+      assert.equal(hook.listener(request, () => 'downstream'), 'downstream')
+      assert.equal(request.messages.length, 4)
+      const guard = messageText(request.messages.at(-1))
+      assert.ok(guard.includes(persona), 'the runtime supplies its live custom persona')
+      assert.equal(applyQqCompactionGuard(request, persona), false, 'the installed guard is idempotent')
+    } finally {
+      await runtime.stop()
+    }
+  }, 'qq-compaction-persona-runtime-')
 })

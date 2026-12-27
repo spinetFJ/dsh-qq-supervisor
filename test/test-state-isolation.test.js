@@ -10,7 +10,7 @@ const GUARD_FILE = fileURLToPath(import.meta.url)
 const TEST_DIR = path.dirname(GUARD_FILE)
 const PROJECT_ROOT = path.resolve(TEST_DIR, '..')
 
-test('the full test suite never writes the default DSH semantic indexes', { timeout: 120_000 }, async () => {
+test('the full test suite never writes the default DSH semantic indexes', { timeout: 660_000 }, async () => {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), 'qq-supervisor-isolation-'))
   try {
     const stateDir = path.join(home, 'qq-supervisor')
@@ -36,14 +36,16 @@ test('the full test suite never writes the default DSH semantic indexes', { time
     delete env.NODE_TEST_CONTEXT
     const result = spawnSync(
       process.execPath,
-      ['--test', '--test-reporter=dot', ...testFiles],
+      // Serial: the nested re-run must not fan out parallel test workers any
+      // more than the outer run does (resource exhaustion crashed the host).
+      ['--test', '--test-concurrency=1', '--test-reporter=dot', ...testFiles],
       {
         cwd: PROJECT_ROOT,
         env,
         encoding: 'utf8',
-        timeout: 110_000,
+        timeout: 600_000,
         windowsHide: true,
-        maxBuffer: 8 * 1024 * 1024,
+        maxBuffer: 16 * 1024 * 1024,
       },
     )
     assert.equal(result.error, undefined, `isolated test run could not complete: ${result.error?.message ?? ''}`)

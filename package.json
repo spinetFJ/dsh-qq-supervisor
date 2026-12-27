@@ -27,7 +27,7 @@
     "dsh": "^0.3.0-rc.4"
   },
   "scripts": {
-    "test": "node --test"
+    "test": "node --test --test-concurrency=1"
   },
   "dependencies": {
     "@deepseek-ai/schemastery": "~3.20.1",
