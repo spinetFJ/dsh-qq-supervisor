@@ -194,6 +194,14 @@ export class QQSupervisorRuntime {
     this.sendRecall = undefined
     this.sendRecallStream = undefined
     this.offCompactionGuard = undefined
+    // Live-config side-effect bookkeeping (see syncVolatileConfig): the last
+    // applied snapshot keeps unrelated volatile updates from re-arming
+    // timers/reinstalling notifiers, and the generation counter invalidates
+    // in-flight history-index setup chains across stop()/restarts.
+    this.lastVolatileSync = undefined
+    this.volatileSyncGeneration = 0
+    this.historySemanticSetupTask = undefined
+    this.volatileMirrorTask = undefined
     // Group administration/invites/recall live in their own service; all
     // shared state stays on this runtime and is read through service.rt.
     this.groupAdminService = new GroupAdminService(this)
@@ -378,8 +386,7 @@ export class QQSupervisorRuntime {
       }
     }, { global: true })
     this.offVolatileUpdate = subscribe(this.ctx, DSH_EVENTS.loaderVolatileUpdate, () => {
-      void this.syncPersonaMirror()
-      this.scheduleStickerRelocation()
+      this.syncVolatileConfig()
     })
 
     this.relay.install()
@@ -429,6 +436,11 @@ export class QQSupervisorRuntime {
     this.installSelfReloadGuard()
 
     this.#armDigestTimer(this.config.digestIntervalMs)
+    // Seed the volatile side-effect snapshot from the values start() actually
+    // applied (digest timer, client timeout, paths, indexes, send recall,
+    // notifier), so the first settings save only fires effects for fields
+    // that really changed.
+    this.syncVolatileConfig()
 
     const buffered = this.domain.table('buffer').get(BUFFER_KEY)?.items ?? []
     if (buffered.length > 0) setTimeout(() => { void this.#runDigestTick() }, 200).unref?.()
@@ -441,6 +453,11 @@ export class QQSupervisorRuntime {
 
   async stop() {
     if (this.stopping) return
+    this.volatileSyncGeneration += 1
+    // Drain any in-flight volatile persona-mirror write before teardown so a
+    // late atomic rename cannot recreate files in a workspace being removed.
+    try { await this.volatileMirrorTask } catch { /* syncPersonaMirror logs its own failure */ }
+    this.volatileMirrorTask = undefined
     try { this.offSelfReloadGuard?.() } catch { /* restore the plugin-manager methods */ }
     this.offSelfReloadGuard = undefined
     this.stopping = true
@@ -521,6 +538,148 @@ export class QQSupervisorRuntime {
     try { await this.domain?.close() } catch (error) { this.log('warn', `storage close: ${String(error?.message ?? error)}`) }
     this.domain = undefined
     this.started = false
+    this.lastVolatileSync = undefined
+    this.historySemanticSetupTask = undefined
+  }
+
+  /**
+   * Apply live (volatile) Config changes that need more than a getter:
+   * re-arm the digest timer, push the action timeout into the OneBot client,
+   * re-resolve memory/persona paths, restart/stop the history semantic index,
+   * gate send recall + sticker prewarm, reinstall the completion notifier and
+   * sync send-recall thresholds. Called from the loader/volatile-update
+   * subscription and safe to call directly (tests). Pure-getter fields need
+   * no work here. Each side effect only fires when its own value changed
+   * since the previous sync, so an unrelated settings save never churns
+   * timers/notifiers/indexes. Never throws; background failures only log.
+   */
+  syncVolatileConfig() {
+    if (this.stopping) return
+    const config = this.config
+    const previous = this.lastVolatileSync ?? {}
+    const next = {
+      digestIntervalMs: config.digestIntervalMs,
+      actionTimeoutMs: config.actionTimeoutMs,
+      memoryFile: config.memoryFile,
+      personaFile: config.personaFile,
+      historySemanticEnabled: config.historySemanticEnabled !== false,
+      stickerEmbeddingEnabled: config.stickerEmbeddingEnabled !== false,
+      sessionCompletionNotify: config.sessionCompletionNotify !== false,
+      sessionCompletionQuietMs: config.sessionCompletionQuietMs,
+      sendRecallTimeoutMs: config.sendRecallTimeoutMs,
+      sendRecallMemoryReasoningMinSimilarity: config.sendRecallMemoryReasoningMinSimilarity,
+      sendRecallMemoryTextMinSimilarity: config.sendRecallMemoryTextMinSimilarity,
+      sendRecallSlangReasoningMinSimilarity: config.sendRecallSlangReasoningMinSimilarity,
+      sendRecallSlangTextMinSimilarity: config.sendRecallSlangTextMinSimilarity,
+    }
+    this.lastVolatileSync = next
+    // Existing persona-mirror / sticker-relocation behavior stays unconditional
+    // (both are internally deduplicated), matching the previous subscription.
+    // The mirror task is tracked so stop() can drain it before teardown.
+    const mirror = Promise.resolve(this.syncPersonaMirror())
+      .catch(error => this.log('warn', `persona mirror sync failed: ${String(error?.message ?? error)}`))
+    this.volatileMirrorTask = mirror
+    void mirror.finally(() => {
+      if (this.volatileMirrorTask === mirror) this.volatileMirrorTask = undefined
+    })
+    this.scheduleStickerRelocation()
+    if (previous.digestIntervalMs !== next.digestIntervalMs) {
+      this.#armDigestTimer(next.digestIntervalMs)
+    }
+    if (this.client !== undefined && previous.actionTimeoutMs !== next.actionTimeoutMs) {
+      this.client.actionTimeoutMs = next.actionTimeoutMs
+    }
+    if (previous.memoryFile !== next.memoryFile) {
+      this.memoryPath = memoryPath(this.workspaceRoot, next.memoryFile)
+      void this.refreshMemory().catch(error => this.log('warn', `memory refresh after live memoryFile change failed: ${String(error?.message ?? error)}`))
+    }
+    if (previous.personaFile !== next.personaFile) {
+      this.personaPath = personaPath(this.workspaceRoot, next.personaFile)
+      const forced = (this.volatileMirrorTask ?? Promise.resolve())
+        .catch(() => {})
+        .then(() => this.syncPersonaMirror(true))
+        .catch(error => this.log('warn', `persona mirror after live personaFile change failed: ${String(error?.message ?? error)}`))
+      this.volatileMirrorTask = forced
+      void forced.finally(() => {
+        if (this.volatileMirrorTask === forced) this.volatileMirrorTask = undefined
+      })
+    }
+    if (previous.historySemanticEnabled !== next.historySemanticEnabled) {
+      if (next.historySemanticEnabled) {
+        this.#setupHistorySemanticIndexLive()
+      } else {
+        this.#teardownHistorySemanticIndexLive()
+      }
+    }
+    if (this.sendRecall !== undefined) {
+      this.sendRecall.enabled = next.stickerEmbeddingEnabled
+      this.sendRecall.timeoutMs = next.sendRecallTimeoutMs
+      this.sendRecall.memoryReasoningMinSimilarity = next.sendRecallMemoryReasoningMinSimilarity
+      this.sendRecall.memoryTextMinSimilarity = next.sendRecallMemoryTextMinSimilarity
+      this.sendRecall.slangReasoningMinSimilarity = next.sendRecallSlangReasoningMinSimilarity
+      this.sendRecall.slangTextMinSimilarity = next.sendRecallSlangTextMinSimilarity
+    }
+    if (previous.stickerEmbeddingEnabled === false && next.stickerEmbeddingEnabled) {
+      // false -> true: start the shared worker prewarm (idempotent; reuses an
+      // in-flight task). true -> false intentionally keeps a running worker;
+      // every entry point is gated by stickerEmbeddingEnabled already.
+      this.startStickerSemanticPrewarm()
+    }
+    if (previous.sessionCompletionNotify !== next.sessionCompletionNotify) {
+      try { this.sessionCompletionNotifier?.dispose() } catch (error) { this.log('warn', `session completion notifier dispose: ${String(error?.message ?? error)}`) }
+      this.sessionCompletionNotifier = undefined
+      this.installSessionCompletionNotifications()
+    } else if (this.sessionCompletionNotifier !== undefined && previous.sessionCompletionQuietMs !== next.sessionCompletionQuietMs) {
+      this.sessionCompletionNotifier.quietMs = next.sessionCompletionQuietMs
+    }
+  }
+
+  /**
+   * Serialized live restart of the history semantic index. Chains onto any
+   * in-flight setup/teardown so rapid on/off toggles cannot interleave, and
+   * re-checks the live flag/generation after each await so a stale chain
+   * never resurrects an index that was switched off (or a stopped runtime).
+   */
+  #setupHistorySemanticIndexLive() {
+    const generation = this.volatileSyncGeneration
+    const task = (this.historySemanticSetupTask ?? Promise.resolve())
+      .catch(() => {})
+      .then(async () => {
+        if (this.stopping || this.volatileSyncGeneration !== generation || this.config.historySemanticEnabled === false) return
+        await this.setupHistorySemanticIndex()
+      })
+      .catch(error => this.log('warn', `history semantic index live setup failed: ${String(error?.message ?? error)}`))
+    this.historySemanticSetupTask = task
+    void task.finally(() => {
+      if (this.historySemanticSetupTask === task) this.historySemanticSetupTask = undefined
+    })
+    return task
+  }
+
+  /**
+   * Live shutdown branch missing from setupHistorySemanticIndex(): unsubscribe
+   * archive inserts, stop the running index and clear it so nothing leaks and
+   * a later enable rebuilds cleanly. Also serialized with live setups.
+   */
+  #teardownHistorySemanticIndexLive() {
+    const generation = this.volatileSyncGeneration
+    const task = (this.historySemanticSetupTask ?? Promise.resolve())
+      .catch(() => {})
+      .then(async () => {
+        if (this.volatileSyncGeneration !== generation || this.config.historySemanticEnabled !== false) return
+        try { this.offHistoryArchiveChange?.() } catch { /* ignore */ }
+        this.offHistoryArchiveChange = undefined
+        const index = this.historySemanticIndex
+        this.historySemanticIndex = undefined
+        this.historySemanticIndexKey = undefined
+        try { await index?.stop() } catch (error) { this.log('warn', `history semantic index stop: ${String(error?.message ?? error)}`) }
+      })
+      .catch(error => this.log('warn', `history semantic index live teardown failed: ${String(error?.message ?? error)}`))
+    this.historySemanticSetupTask = task
+    void task.finally(() => {
+      if (this.historySemanticSetupTask === task) this.historySemanticSetupTask = undefined
+    })
+    return task
   }
 
   async #ensureTables() {

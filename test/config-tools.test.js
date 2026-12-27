@@ -190,6 +190,218 @@ test('access lists treat empty allow as all and deny as stronger', () => {
   assert.equal(passesAccess(wrongUser, groupRecord), false)
 })
 
+// The extended volatile surface: every field below must be a volatile Config
+// field AND resolveConfig must re-read its live holder on every access with
+// the same normalization as the eager path. Defaults never change.
+const VOLATILE_INT_FIELDS = [
+  ['digestIntervalMs', 1_000, 86_400_000],
+  ['digestAfterSendIntervalMs', 1_000, 86_400_000],
+  ['digestMaxBytes', 512, 1_048_576],
+  ['pokeDebounceMs', 0, 60_000],
+  ['maxMessageChars', 100, 10_000],
+  ['fileSendMaxBytes', 1_024, 2_147_483_648],
+  ['fileSendTimeoutMs', 5_000, 1_800_000],
+  ['mediaMaxBytes', 1_024, 536_870_912],
+  ['mediaTimeoutMs', 1_000, 300_000],
+  ['stickerMaxBytes', 1_024, 134_217_728],
+  ['stickerMaxCount', 1, 10_000],
+  ['historyMaxMessages', 10, 10_000],
+  ['sessionCompletionSummaryChars', 80, 4_000],
+  ['sessionCompletionQuietMs', 1_000, 600_000],
+  ['personaPromptMaxBytes', 256, 262_144],
+  ['personaMaxBytes', 1_024, 4_194_304],
+  ['memoryPromptMaxBytes', 256, 262_144],
+  ['sendRecallTimeoutMs', 200, 120_000],
+  ['autoMemoryRecallTopK', 1, 5],
+  ['autoMemoryRecallMaxChars', 400, 4_000],
+  ['autoMemoryRecallTimeoutMs', 500, 15_000],
+  ['autoMemoryRecallSlangTopK', 1, 2],
+  ['autoHistoryRecallTopK', 1, 5],
+  ['autoHistoryRecallMaxChars', 400, 4_000],
+  ['autoMemeRecallTopK', 1, 5],
+  ['autoMemeRecallMaxChars', 400, 4_000],
+  ['autoMemeRecallTimeoutMs', 200, 60_000],
+  ['actionTimeoutMs', 500, 300_000],
+]
+const VOLATILE_FLOAT_FIELDS = [
+  ['autoMemoryRecallMinSimilarity', 0.45, 0.95],
+  ['autoMemoryRecallMinScore', 0.3, 0.95],
+  ['autoMemoryRecallSlangMinSimilarity', 0.35, 0.95],
+  ['autoMemoryRecallSlangMinScore', 0.3, 0.95],
+  ['autoHistoryRecallMinSimilarity', 0.45, 0.95],
+  ['autoHistoryRecallMinScore', 0.3, 0.95],
+  ['autoMemeRecallImageMinScore', 0, 1],
+  ['autoMemeRecallTextMinScore', 0, 1],
+  ['sendRecallMemoryReasoningMinSimilarity', 0, 1],
+  ['sendRecallMemoryTextMinSimilarity', 0, 1],
+  ['sendRecallSlangReasoningMinSimilarity', 0, 1],
+  ['sendRecallSlangTextMinSimilarity', 0, 1],
+]
+const VOLATILE_BOOL_FIELDS = [
+  'reactionSyncEnabled',
+  'autoAcceptGroupInvites',
+  'mediaDownload',
+  'historyBackfill',
+  'memeGalleryEnabled',
+  'memeGalleryCaptureAmbient',
+  'autoMemeRecallEnabled',
+  'historySemanticEnabled',
+  'stickerEmbeddingEnabled',
+  'sessionCompletionNotify',
+]
+const VOLATILE_STRING_DEFAULT_FIELDS = [
+  'localDocsDir',
+  'memoryEmbeddingModelDir',
+  'stickerEmbeddingModelDir',
+  'stickerEmbeddingPython',
+  'stickerEmbeddingIndexFile',
+]
+const VOLATILE_SET_FIELDS = ['allowUsers', 'allowGroups', 'denyUsers', 'denyGroups']
+
+test('extended numeric settings are volatile clamped fields with live holders', () => {
+  const validated = Config({})
+  for (const [key, min, max] of [...VOLATILE_INT_FIELDS, ...VOLATILE_FLOAT_FIELDS]) {
+    assert.equal(Config.dict[key].meta.volatile, true, `${key} is volatile`)
+    assert.equal(typeof validated[key].get, 'function', `${key} validates to a holder`)
+    const fallback = Config.dict[key].meta.default
+    assert.equal(resolveConfig({})[key], fallback, `${key} default unchanged`)
+    let value = fallback
+    const live = resolveConfig({ [key]: { get: () => value } })
+    assert.equal(live[key], fallback, `${key} reads the holder`)
+    const isInt = VOLATILE_INT_FIELDS.some(([name]) => name === key)
+    value = isInt ? min + 0.9 : Math.min(max, min + 0.11)
+    assert.equal(live[key], isInt ? min : Math.min(max, min + 0.11), `${key} re-reads on each access`)
+    value = max * 1000 + 1
+    assert.equal(live[key], max, `${key} clamps high`)
+    value = min - 1000
+    assert.equal(live[key], min, `${key} clamps low`)
+    value = Number.NaN
+    assert.equal(live[key], fallback, `${key} falls back on NaN`)
+    // Plain values keep working (tests pass plain objects) with the eager
+    // path's pass-through semantics: trunc for ints, no clamp for either.
+    assert.equal(resolveConfig({ [key]: fallback })[key], fallback)
+    assert.equal(resolveConfig({ [key]: max * 2 + 0.9 })[key], isInt ? Math.trunc(max * 2 + 0.9) : max * 2 + 0.9, `${key} plain out-of-range value passes through like the eager resolve`)
+  }
+})
+
+test('extended boolean settings are volatile with their documented semantics', () => {
+  const validated = Config({})
+  for (const key of [...VOLATILE_BOOL_FIELDS, 'mediaDownloadAmbient']) {
+    assert.equal(Config.dict[key].meta.volatile, true, `${key} is volatile`)
+    assert.equal(typeof validated[key].get, 'function', `${key} validates to a holder`)
+    const strictTrue = key === 'mediaDownloadAmbient'
+    let value = Config.dict[key].meta.default
+    const live = resolveConfig({ [key]: { get: () => value } })
+    assert.equal(live[key], value, `${key} reads the holder`)
+    value = !value
+    assert.equal(live[key], value, `${key} re-reads on each access`)
+    value = undefined
+    assert.equal(live[key], strictTrue ? false : true, `${key} undefined means default-on unless strictly true`)
+    value = 'yes'
+    assert.equal(live[key], strictTrue ? false : true, `${key} non-boolean truthy is not true for strict fields`)
+    value = false
+    assert.equal(live[key], false)
+    value = true
+    assert.equal(live[key], true)
+  }
+})
+
+test('extended string settings are volatile with trim/default/basename cleaning', () => {
+  const validated = Config({})
+  for (const key of VOLATILE_STRING_DEFAULT_FIELDS) {
+    assert.equal(Config.dict[key].meta.volatile, true, `${key} is volatile`)
+    assert.equal(typeof validated[key].get, 'function', `${key} validates to a holder`)
+    const fallback = Config.dict[key].meta.default
+    let value = fallback
+    const live = resolveConfig({ [key]: { get: () => value } })
+    assert.equal(live[key], fallback)
+    value = '  D:/models/other  '
+    assert.equal(live[key], 'D:/models/other', `${key} trims live values`)
+    value = '   '
+    assert.equal(live[key], fallback, `${key} blank falls back to the default`)
+  }
+  for (const key of ['slangFile', 'provider', 'model']) {
+    assert.equal(Config.dict[key].meta.volatile, true, `${key} is volatile`)
+    assert.equal(typeof validated[key].get, 'function', `${key} validates to a holder`)
+    let value = Config.dict[key].meta.default
+    const live = resolveConfig({ [key]: { get: () => value } })
+    assert.equal(live[key], String(value).trim())
+    value = '  tuned-value  '
+    assert.equal(live[key], 'tuned-value', `${key} trims live values`)
+    value = ''
+    assert.equal(live[key], '', `${key} blank stays blank`)
+  }
+  for (const key of ['memoryFile', 'personaFile']) {
+    assert.equal(Config.dict[key].meta.volatile, true, `${key} is volatile`)
+    assert.equal(typeof validated[key].get, 'function', `${key} validates to a holder`)
+    const fallback = Config.dict[key].meta.default
+    let value = fallback
+    const live = resolveConfig({ [key]: { get: () => value } })
+    assert.equal(live[key], fallback)
+    value = '../nested/../OTHER.md'
+    assert.equal(live[key], 'OTHER.md', `${key} keeps only the basename`)
+    value = '   '
+    assert.equal(live[key], fallback, `${key} blank falls back to the default`)
+  }
+})
+
+test('localDocsFiles and access Sets rebuild from live holders on every read', () => {
+  assert.equal(Config.dict.localDocsFiles.meta.volatile, true)
+  let files = ['群梗摘录.md']
+  const live = resolveConfig({ localDocsFiles: { get: () => files } })
+  assert.deepEqual(live.localDocsFiles, ['群梗摘录.md'])
+  files = ['  a.md  ', '', null, 'b.md']
+  assert.deepEqual(live.localDocsFiles, ['a.md', 'b.md'], 'map String/trim/filter Boolean on each read')
+  files = 'not-an-array'
+  assert.deepEqual(live.localDocsFiles, ['群梗摘录.md'], 'non-array falls back to the default list')
+
+  const privateRecord = normalizeMessageEvent({
+    post_type: 'message', message_type: 'private', user_id: 20001, message_id: 1, time: 1, message: 'x',
+  }, { selfId: '10000' })
+  const groupRecord = normalizeMessageEvent({
+    post_type: 'message', message_type: 'group', group_id: 30001, user_id: 20001, message_id: 2, time: 1, message: 'x',
+  }, { selfId: '10000' })
+  const lists = { allowUsers: [], allowGroups: [], denyUsers: [], denyGroups: [] }
+  const access = resolveConfig(Object.fromEntries(
+    VOLATILE_SET_FIELDS.map(key => [key, { get: () => lists[key] }]),
+  ))
+  for (const key of VOLATILE_SET_FIELDS) {
+    assert.equal(Config.dict[key].meta.volatile, true, `${key} is volatile`)
+    assert.ok(access[key] instanceof Set, `${key} keeps the Set interface`)
+    assert.equal(access[key].size, 0)
+  }
+  assert.equal(passesAccess(access, privateRecord), true)
+  lists.allowUsers = [' 20001 ', '']
+  assert.equal(access.allowUsers.has('20001'), true, 'trimmed ids apply without reload')
+  assert.equal(access.allowUsers.size, 1)
+  assert.equal(passesAccess(access, privateRecord), true)
+  lists.allowUsers = ['99999']
+  assert.equal(passesAccess(access, privateRecord), false, 'Set rebuilds on each read, no caching')
+  lists.allowUsers = []
+  lists.denyGroups = ['30001']
+  assert.equal(passesAccess(access, groupRecord), false)
+  assert.equal(passesAccess(access, privateRecord), true)
+  lists.denyGroups = []
+  lists.allowGroups = ['30001']
+  assert.equal(passesAccess(access, groupRecord), true)
+  lists.allowGroups = ['30002']
+  assert.equal(passesAccess(access, groupRecord), false)
+  lists.allowGroups = []
+  lists.denyUsers = ['20001']
+  assert.equal(passesAccess(access, privateRecord), false)
+  assert.equal(passesAccess(access, groupRecord), false)
+})
+
+test('transport/link/archive-location settings stay non-volatile (baked)', () => {
+  for (const key of [
+    'transport', 'listenHost', 'listenPort', 'listenPath', 'wsUrl', 'tokenEnv', 'token',
+    'expectedSelfId', 'heartbeatIntervalMs', 'heartbeatTimeoutMs', 'reconnectMinMs',
+    'reconnectMaxMs', 'cwd', 'historyFile', 'mediaDir', 'memeGalleryDir',
+  ]) {
+    assert.notEqual(Config.dict[key].meta.volatile, true, `${key} must stay baked`)
+  }
+})
+
 test('buildTools returns every supervisor tool with valid raw definitions', () => {
   const runtime = {
     sessionId: 's1',
