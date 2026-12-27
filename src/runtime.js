@@ -34,7 +34,7 @@ import {
   BUFFER_KEY,
   INBOX_KEY,
 } from './state.js'
-import { ensureMemoryFile, appendMemory, appendMarkdownFile, readMemory, replaceMemory, memoryPath } from './memory.js'
+import { ensureMemoryFile, replaceMemory, memoryPath } from './memory.js'
 import {
   DEFAULT_PERSONA,
   replacePersona,
@@ -71,13 +71,9 @@ import { EmbeddingService } from './services/embedding-service.js'
 import { StickerService } from './services/sticker-service.js'
 import { MemeService } from './services/meme-service.js'
 import { ReactionsService } from './services/reactions-service.js'
+import { AutoRecallService } from './services/auto-recall-service.js'
+import { MemoryService } from './services/memory-service.js'
 import { LocalDocsIndex } from './local-docs.js'
-import { getLocalMemoryEmbedder, MultiSourceMemorySearch } from './memory-search.js'
-import { autoRecallQueriesForItem, formatAutoMemoryRecallBlock, parseAutoRecallMessages, selectAutoRecallHits } from './memory-auto-recall.js'
-import { HistorySemanticIndex } from './history-semantic-index.js'
-import { formatAutoHistoryRecallBlock, selectAutoHistoryHits } from './history-auto-recall.js'
-import { extractMemeChatKeys, isMemeChatKey } from './meme-gallery.js'
-import { formatAutoMemeRecallBlock, selectMemeRecallHits } from './meme-auto-recall.js'
 import { installSupervisorSelfReloadGuard } from './safe-reload.js'
 import { assertQqStyleSendAllowed } from './qq-style-gate.js'
 import { reasoningTextFromMessage } from './send-semantic-query.js'
@@ -108,8 +104,6 @@ import { lookupService } from './dsh/services.js'
 import { DSH_EVENTS, subscribe } from './dsh/events.js'
 
 const SEEN_LIMIT = 2000
-const MEMORY_REFRESH_BYTES = 4 * 1024 * 1024
-const SLANG_APPEND_MAX_BYTES = 1_048_576
 const HISTORY_BACKFILL_LIMIT = 50
 const HISTORY_BACKFILL_PAGES = 2
 const HISTORY_BACKFILL_MAX_CHATS = 30
@@ -234,6 +228,12 @@ export class QQSupervisorRuntime {
     // Emoji reactions (send/notice/sync/pending-delivered bookkeeping) live in
     // their own service; the refresh map and backfill set are exclusive to it.
     this.reactionsService = new ReactionsService(this)
+    // Automatic per-wake recall (memory/history/meme) lives in its own service;
+    // all shared state stays on this runtime and is read through service.rt.
+    this.autoRecallService = new AutoRecallService(this)
+    // MEMORY.md cache, qq_memory writes, the semantic store and the history
+    // index lifecycle live in their own service; shared state stays here too.
+    this.memoryService = new MemoryService(this)
   }
 
   log(level, ...args) {
@@ -341,7 +341,7 @@ export class QQSupervisorRuntime {
     this.sessionId = meta.supervisorSessionId
     this.tools = buildTools(this)
     this.installComputerUseGuard()
-    await this.#setupHistorySemanticIndex()
+    await this.setupHistorySemanticIndex()
 
     // Thought-side memory recall is split out of this runtime: the service
     // owns indexing/formatting/one-per-turn state, and the stream middleware
@@ -1907,9 +1907,9 @@ export class QQSupervisorRuntime {
         }
         this.trackedPrompts.set(item.id, item.kind === 'reminder' ? 'reminder' : 'normal')
         const [autoMemoryRecall, autoHistoryRecall, autoMemeRecall] = await Promise.all([
-          this.#autoMemoryRecallForItem(item),
-          this.#autoHistoryRecallForItem(item),
-          this.#autoMemeRecallForItem(item),
+          this.autoMemoryRecallForItem(item),
+          this.autoHistoryRecallForItem(item),
+          this.autoMemeRecallForItem(item),
         ])
         const content = [{ type: 'text', text: item.text }]
         if (autoMemoryRecall !== undefined) content.push({ type: 'text', text: autoMemoryRecall })
@@ -2081,7 +2081,7 @@ export class QQSupervisorRuntime {
       }
       minSimilarity = value
     }
-    const index = this.historySemanticIndex ?? this.#getHistorySemanticIndex()
+    const index = this.historySemanticIndex ?? this.getHistorySemanticIndex()
     if (index === undefined) throw new Error('chat-archive semantic index is disabled or unavailable')
     const result = await index.search({
       query: options.query,
@@ -4225,843 +4225,59 @@ export class QQSupervisorRuntime {
   }
 
   // -------------------------------------------------------------------------
-  // Memory helpers used by tools
+  // Memory and automatic recall (delegates; implementations live in the services)
   // -------------------------------------------------------------------------
 
-  async refreshMemory() {
-    try {
-      const text = await readMemory(this.workspaceRoot, this.config.memoryFile)
-      this.memoryText = clipUtf8(text, MEMORY_REFRESH_BYTES)
-    } catch (error) {
-      this.memoryText = ''
-      this.log('warn', `memory read failed: ${String(error?.message ?? error)}`)
-    }
-  }
+  /** Reload the bounded MEMORY.md prompt cache; implementation lives in MemoryService. */
+  async refreshMemory() { return await this.memoryService.refreshMemory() }
 
-  async memoryRead() {
-    await this.refreshMemory()
-    const content = clipUtf8(this.memoryText.trim(), this.config.memoryMaxBytes)
-    return { file: this.memoryPath, bytes: Buffer.byteLength(this.memoryText, 'utf8'), content }
-  }
+  /** qq_memory read bridge; implementation lives in MemoryService. */
+  async memoryRead() { return await this.memoryService.memoryRead() }
 
-  async memoryAppend(text) {
-    if (typeof text !== 'string' || text.trim().length === 0) throw new Error('text must contain non-whitespace characters')
-    const result = await appendMemory(this.workspaceRoot, this.config.memoryFile, text, this.config.memoryMaxBytes)
-    await this.refreshMemory()
-    return { ...result, file: this.memoryPath }
-  }
+  /** qq_memory append bridge; implementation lives in MemoryService. */
+  async memoryAppend(text) { return await this.memoryService.memoryAppend(text) }
 
-  /**
-   * Append one complete Markdown table row (or rows) to the separate group-slang
-   * table and immediately refresh its derived index. read/append above stay
-   * MEMORY.md-only (the old qq_memory replace action was removed). The file
-   * must exist and its configured slangFile must not be empty; we never
-   * silently create a table without its header.
-   *
-   * @param {string} text
-   */
-  async memorySlangAppend(text) {
-    if (typeof text !== 'string' || text.trim().length === 0) {
-      throw new Error('text must contain non-whitespace characters')
-    }
-    const configured = String(this.config.slangFile ?? '').trim()
-    if (configured.length === 0) {
-      const error = new Error('slangFile is not configured; cannot write the group-slang table')
-      error.code = 'SLANG_NOT_CONFIGURED'
-      throw error
-    }
-    const slangPath = path.isAbsolute(configured) ? path.normalize(configured) : path.resolve(this.workspaceRoot, configured)
-    try {
-      await fs.access(slangPath)
-    } catch {
-      const error = new Error(`group-slang table not found: ${slangPath}; create it with a Markdown header (词条/含义) first`)
-      error.code = 'SLANG_FILE_NOT_FOUND'
-      throw error
-    }
-    const store = this.#getMemorySearchStore()
-    if (store?.slang === undefined) {
-      const error = new Error('group-slang index source is not configured; cannot write the slang table')
-      error.code = 'SLANG_NOT_CONFIGURED'
-      throw error
-    }
-    const written = await appendMarkdownFile(slangPath, text, SLANG_APPEND_MAX_BYTES)
-    let indexResult
-    try {
-      const ensured = await store.slang.ensureFresh()
-      const status = await store.slang.status()
-      indexResult = {
-        indexed: status.indexed === true,
-        chunks: Number.isFinite(status.chunks) ? status.chunks : 0,
-        fresh: status.fresh === true,
-        rebuilt: ensured.rebuilt === true,
-        newChunks: Number.isFinite(ensured.newChunks) ? ensured.newChunks : 0,
-        reusedChunks: Number.isFinite(ensured.reusedChunks) ? ensured.reusedChunks : 0,
-      }
-    } catch (error) {
-      indexResult = {
-        indexed: false,
-        chunks: null,
-        fresh: false,
-        rebuilt: false,
-        newChunks: 0,
-        reusedChunks: 0,
-        indexError: clipUtf8(String(error?.message ?? error), 500),
-      }
-    }
-    return {
-      ok: true,
-      action: 'slang_append',
-      source: 'slang',
-      file: slangPath,
-      ...written,
-      ...indexResult,
-    }
-  }
+  /** qq_memory slang_append bridge; implementation lives in MemoryService. */
+  async memorySlangAppend(text) { return await this.memoryService.memorySlangAppend(text) }
 
-  #memoryEmbeddingModelDir() {
-    const configured = String(this.config.memoryEmbeddingModelDir ?? '').trim()
-    return configured.length > 0
-      ? (path.isAbsolute(configured) ? path.normalize(configured) : path.resolve(this.workspaceRoot, configured))
-      : 'E:/models/qq-memory-embedding'
-  }
+  /** qq_memory search bridge; implementation lives in MemoryService. */
+  async memorySearch(input = {}) { return await this.memoryService.memorySearch(input) }
 
-  #getMemorySearchStore() {
-    const modelDir = this.#memoryEmbeddingModelDir()
-    const indexDir = path.dirname(this.config.historyFile)
-    const memoryIndexFile = path.join(indexDir, 'memory-semantic-index.json')
-    const configuredSlang = String(this.config.slangFile ?? '').trim()
-    const slangPath = configuredSlang.length > 0
-      ? (path.isAbsolute(configuredSlang) ? path.normalize(configuredSlang) : path.resolve(this.workspaceRoot, configuredSlang))
-      : undefined
-    const slangIndexFile = path.join(indexDir, 'slang-semantic-index.json')
-    const key = JSON.stringify({ memoryPath: this.memoryPath, indexDir, modelDir, slangPath: slangPath ?? '' })
-    if (this.memorySearchStore === undefined || this.memorySearchStoreKey !== key) {
-      this.memorySearchStore = new MultiSourceMemorySearch({
-        memoryPath: this.memoryPath,
-        memoryIndexFile,
-        ...(slangPath === undefined ? {} : { slangPath }),
-        slangIndexFile,
-        embedder: getLocalMemoryEmbedder(modelDir),
-      })
-      this.memorySearchStoreKey = key
-    }
-    return this.memorySearchStore
-  }
+  /** qq_memory status bridge; implementation lives in MemoryService. */
+  async memorySearchStatus() { return await this.memoryService.memorySearchStatus() }
 
-  #historySemanticIndexFile() {
-    return path.join(path.dirname(this.config.historyFile), 'history-semantic-index.sqlite')
-  }
+  /** qq_memory reindex bridge; implementation lives in MemoryService. */
+  async memoryReindex(input = {}) { return await this.memoryService.memoryReindex(input) }
 
-  #getHistorySemanticIndex() {
-    if (this.config.historySemanticEnabled === false || this.historyStore === undefined) return undefined
-    const modelDir = this.#memoryEmbeddingModelDir()
-    const indexFile = this.#historySemanticIndexFile()
-    const key = JSON.stringify({ historyFile: this.historyStore.file, indexFile, modelDir })
-    if (this.historySemanticIndex === undefined || this.historySemanticIndexKey !== key) {
-      this.historySemanticIndex = new HistorySemanticIndex({
-        historyStore: this.historyStore,
-        indexFile,
-        embedder: getLocalMemoryEmbedder(modelDir),
-        log: (level, message) => this.log(level, message),
-      })
-      this.historySemanticIndexKey = key
-    }
-    return this.historySemanticIndex
-  }
+  /** Combined history-index + automatic-recall status for operators/tests; implementation lives in MemoryService. */
+  async historySemanticStatus() { return await this.memoryService.historySemanticStatus() }
 
-  /**
-   * Start the background history index and subscribe to archive inserts. A
-   * failed index (for example a missing local model) is logged and left
-   * unavailable; it never blocks plugin start, QQ delivery or memory recall.
-   */
-  async #setupHistorySemanticIndex() {
-    try { this.offHistoryArchiveChange?.() } catch { /* ignore */ }
-    this.offHistoryArchiveChange = undefined
-    const index = this.#getHistorySemanticIndex()
-    if (index === undefined) return
-    try {
-      await index.start()
-      this.offHistoryArchiveChange = this.historyStore.onChange(() => index.notifyChanged())
-    } catch (error) {
-      this.historySemanticIndex = undefined
-      this.historySemanticIndexKey = undefined
-      this.log('warn', `history semantic index unavailable: ${String(error?.message ?? error)}`)
-    }
-  }
+  /** Local multi-source MEMORY.md/slang semantic store; implementation lives in MemoryService. */
+  getMemorySearchStore() { return this.memoryService.getMemorySearchStore() }
 
-  /**
-   * Read-only local semantic recall over MEMORY.md. The index is derived from
-   * the current file and automatically refreshed; the memory file itself is
-   * never edited here. No network or model provider is used; CPU ONNX only.
-   * @param {{ query?: string, topK?: number, minSimilarity?: number, mode?: string }} input
-   */
-  async memorySearch(input = {}) {
-    const result = await this.#getMemorySearchStore().search(input)
-    return { ok: true, action: 'search', ...result }
-  }
+  /** History semantic index over the local embedder; implementation lives in MemoryService. */
+  getHistorySemanticIndex() { return this.memoryService.getHistorySemanticIndex() }
 
-  async memorySearchStatus() {
-    const result = await this.#getMemorySearchStore().status()
-    const autoRecall = this.#autoMemoryRecallSettings()
-    return {
-      ok: true,
-      action: 'status',
-      ...result,
-      autoRecall: {
-        enabled: autoRecall.enabled,
-        settings: {
-          topK: autoRecall.topK,
-          minSimilarity: autoRecall.minSimilarity,
-          minScore: autoRecall.minScore,
-          maxChars: autoRecall.maxChars,
-          timeoutMs: autoRecall.timeoutMs,
-          slangEnabled: autoRecall.slangEnabled,
-          slangTopK: autoRecall.slangTopK,
-          slangMinSimilarity: autoRecall.slangMinSimilarity,
-          slangMinScore: autoRecall.slangMinScore,
-        },
-        last: this.lastAutoMemoryRecall ?? null,
-      },
-    }
-  }
+  /** Start the background history index and archive subscription; implementation lives in MemoryService. */
+  async setupHistorySemanticIndex() { return await this.memoryService.setupHistorySemanticIndex() }
 
-  async memoryReindex(input = {}) {
-    const result = await this.#getMemorySearchStore().reindex(input)
-    return { ok: true, action: 'reindex', ...result }
-  }
+  /** Clamped automatic memory-recall settings; implementation lives in AutoRecallService. */
+  autoMemoryRecallSettings() { return this.autoRecallService.autoMemoryRecallSettings() }
 
-  #autoMemoryRecallSettings() {
-    const number = (value, fallback, min, max) => typeof value === 'number' && Number.isFinite(value)
-      ? Math.min(max, Math.max(min, value))
-      : fallback
-    return {
-      enabled: this.config.autoMemoryRecallEnabled !== false,
-      topK: Math.trunc(number(this.config.autoMemoryRecallTopK, 3, 1, 5)),
-      minSimilarity: number(this.config.autoMemoryRecallMinSimilarity, 0.55, 0.45, 0.95),
-      minScore: number(this.config.autoMemoryRecallMinScore, 0.5, 0.3, 0.95),
-      maxChars: Math.trunc(number(this.config.autoMemoryRecallMaxChars, 1600, 400, 4000)),
-      timeoutMs: Math.trunc(number(this.config.autoMemoryRecallTimeoutMs, 3000, 500, 15000)),
-      slangEnabled: this.config.autoMemoryRecallSlangEnabled !== false,
-      slangTopK: Math.trunc(number(this.config.autoMemoryRecallSlangTopK, 1, 1, 2)),
-      slangMinSimilarity: number(this.config.autoMemoryRecallSlangMinSimilarity, 0.45, 0.35, 0.95),
-      slangMinScore: number(this.config.autoMemoryRecallSlangMinScore, 0.5, 0.3, 0.95),
-    }
-  }
+  /** Clamped automatic history-recall settings; implementation lives in AutoRecallService. */
+  autoHistoryRecallSettings() { return this.autoRecallService.autoHistoryRecallSettings() }
 
-  #autoHistoryRecallSettings() {
-    const number = (value, fallback, min, max) => typeof value === 'number' && Number.isFinite(value)
-      ? Math.min(max, Math.max(min, value))
-      : fallback
-    const memory = this.#autoMemoryRecallSettings()
-    return {
-      enabled: this.config.historySemanticEnabled !== false && this.config.autoHistoryRecallEnabled !== false,
-      topK: Math.trunc(number(this.config.autoHistoryRecallTopK, 2, 1, 5)),
-      minSimilarity: number(this.config.autoHistoryRecallMinSimilarity, 0.58, 0.45, 0.95),
-      minScore: number(this.config.autoHistoryRecallMinScore, 0.55, 0.3, 0.95),
-      maxChars: Math.trunc(number(this.config.autoHistoryRecallMaxChars, 1600, 400, 4000)),
-      timeoutMs: memory.timeoutMs,
-    }
-  }
+  /** Clamped automatic meme-recall settings; implementation lives in AutoRecallService. */
+  autoMemeRecallSettings() { return this.autoRecallService.autoMemeRecallSettings() }
 
-  #autoMemeRecallSettings() {
-    const number = (value, fallback, min, max) => typeof value === 'number' && Number.isFinite(value)
-      ? Math.min(max, Math.max(min, value))
-      : fallback
-    return {
-      enabled: this.config.memeGalleryEnabled !== false
-        && this.config.stickerEmbeddingEnabled !== false
-        && this.config.autoMemeRecallEnabled !== false,
-      topK: Math.trunc(number(this.config.autoMemeRecallTopK, 2, 1, 5)),
-      maxChars: Math.trunc(number(this.config.autoMemeRecallMaxChars, 1_600, 400, 4_000)),
-      timeoutMs: Math.trunc(number(this.config.autoMemeRecallTimeoutMs, 15_000, 200, 60_000)),
-      imageMinScore: number(this.config.autoMemeRecallImageMinScore, 0.78, 0, 1),
-      textMinScore: number(this.config.autoMemeRecallTextMinScore, 0.50, 0, 1),
-    }
-  }
+  /** Per-wake automatic memory recall bridge for the inbox pump; implementation lives in AutoRecallService. */
+  async autoMemoryRecallForItem(item) { return await this.autoRecallService.autoMemoryRecallForItem(item) }
 
-  async #runAutoMemoryRecall(queries, settings) {
-    const store = this.#getMemorySearchStore()
-    const all = []
-    let rebuilt = false
-    let chunks
-    const sourceStats = {}
-    const warnings = []
-    const hasSources = typeof store.searchSources === 'function'
-    // Keep a few extra candidates per query so the heading-level automatic
-    // dedupe can still surface a different (e.g. newer/pending) section.
-    const candidateTopK = Math.min(10, settings.topK * 2 + 2)
-    for (const query of queries) {
-      if (hasSources) {
-        const result = await store.searchSources({
-          query,
-          topK: candidateTopK,
-          mode: 'hybrid',
-          source: settings.slangEnabled ? 'all' : 'memory',
-          minSimilarities: {
-            memory: settings.minSimilarity,
-            slang: settings.slangMinSimilarity,
-          },
-        })
-        for (const [kind, found] of Object.entries(result.bySource ?? {})) {
-          all.push(...found.results)
-          if (found.index?.rebuilt === true) rebuilt = true
-          const stat = sourceStats[kind] ?? { chunks: 0, rebuilt: false }
-          if (Number.isSafeInteger(found.index?.chunks)) stat.chunks = found.index.chunks
-          if (found.index?.rebuilt === true) stat.rebuilt = true
-          sourceStats[kind] = stat
-        }
-        if (Array.isArray(result.warnings)) warnings.push(...result.warnings)
-      } else {
-        const result = await store.search({
-          query,
-          topK: candidateTopK,
-          minSimilarity: settings.minSimilarity,
-          mode: 'hybrid',
-        })
-        all.push(...result.results)
-        rebuilt = rebuilt || result.index?.rebuilt === true
-        chunks = result.index?.chunks
-      }
-    }
-    if (hasSources) chunks = sourceStats.memory?.chunks
-    const hits = selectAutoRecallHits(all, {
-      minSimilarity: settings.minSimilarity,
-      minScore: settings.minScore,
-      topK: settings.topK,
-      ...(hasSources ? {
-        slang: {
-          enabled: settings.slangEnabled,
-          maxSlots: settings.slangTopK,
-          minSimilarity: settings.slangMinSimilarity,
-          minScore: settings.slangMinScore,
-        },
-      } : {}),
-    })
-    const rawTop = [...all]
-      .sort((left, right) => Number(right.score) - Number(left.score)
-        || Number(right.similarity) - Number(left.similarity)
-        || String(left.id ?? '').localeCompare(String(right.id ?? ''), 'en', { numeric: true }))
-      .slice(0, 3)
-    return {
-      hits,
-      rawTop,
-      rebuilt,
-      chunks,
-      queryCount: queries.length,
-      ...(Object.keys(sourceStats).length > 0 ? { sources: sourceStats } : {}),
-      ...(warnings.length > 0 ? { warnings } : {}),
-    }
-  }
+  /** Per-wake automatic history recall bridge for the inbox pump; implementation lives in AutoRecallService. */
+  async autoHistoryRecallForItem(item) { return await this.autoRecallService.autoHistoryRecallForItem(item) }
 
-  /**
-   * Automatic, per-wake recall for one normal QQ item. Called only from the
-   * inbox pump before sessionController.prompt. It returns nothing on a miss,
-   * disabled state, timeout or any local-model/index failure, so dispatch never
-   * blocks on this optional enhancement. The underlying search may finish after
-   * a timeout and keep the local model/index warm for the next wake.
-   *
-   * @param {{ id?: string, kind?: string, interrupt?: boolean, text?: string }} item
-   * @returns {Promise<string | undefined>}
-   */
-  async #autoMemoryRecallForItem(item) {
-    if (item?.kind !== 'digest' && !(item?.kind === 'immediate' && item?.interrupt === true)) return undefined
-    const settings = this.#autoMemoryRecallSettings()
-    const startedAt = Date.now()
-    const base = { at: startedAt, trigger: item.kind }
-    if (!settings.enabled) {
-      this.lastAutoMemoryRecall = { ...base, outcome: 'disabled', queries: 0, durationMs: 0 }
-      return undefined
-    }
-    const queries = autoRecallQueriesForItem(item)
-    if (queries.length === 0) {
-      this.lastAutoMemoryRecall = {
-        ...base,
-        outcome: 'skipped',
-        reason: 'no-substantive-query',
-        queries: 0,
-        durationMs: Date.now() - startedAt,
-      }
-      return undefined
-    }
-    let timer
-    try {
-      const attempt = this.#runAutoMemoryRecall(queries, settings)
-      const timeoutPromise = new Promise(resolve => {
-        timer = setTimeout(() => resolve({ timeout: true }), settings.timeoutMs)
-        timer.unref?.()
-      })
-      const outcome = await Promise.race([
-        attempt.then(value => ({ value }), error => ({ error })),
-        timeoutPromise,
-      ])
-      if (timer !== undefined) clearTimeout(timer)
-      if (outcome.timeout === true) {
-        this.lastAutoMemoryRecall = {
-          ...base,
-          outcome: 'timeout',
-          queries: queries.length,
-          durationMs: Date.now() - startedAt,
-          timeoutMs: settings.timeoutMs,
-        }
-        this.log('warn', `auto memory recall timed out after ${settings.timeoutMs}ms; prompt sent without recall (queries=${queries.length})`)
-        return undefined
-      }
-      if (outcome.error !== undefined) throw outcome.error
-      const result = outcome.value
-      const topForStatus = (result.hits.length > 0 ? result.hits : result.rawTop).slice(0, 3).map(hit => ({
-        title: hit.title,
-        source: hit.source,
-        lineStart: hit.lineStart,
-        lineEnd: hit.lineEnd,
-        similarity: hit.similarity,
-        score: hit.score,
-        ...(hit.term === undefined ? {} : { term: hit.term }),
-        ...(hit.section === undefined ? {} : { section: hit.section }),
-        ...(hit.exactTermMatch === true ? { exactTermMatch: true } : {}),
-        ...(hit.dateHint === undefined ? {} : { dateHint: hit.dateHint }),
-        ...(hit.statusHint === undefined ? {} : { statusHint: hit.statusHint }),
-      }))
-      const extra = {
-        ...(result.sources === undefined ? {} : { sources: result.sources }),
-        ...(result.warnings === undefined ? {} : { warnings: result.warnings }),
-      }
-      if (result.hits.length === 0) {
-        this.lastAutoMemoryRecall = {
-          ...base,
-          outcome: 'no-hit',
-          queries: queries.length,
-          returned: 0,
-          durationMs: Date.now() - startedAt,
-          ...(result.rebuilt ? { rebuilt: true } : {}),
-          ...(result.chunks === undefined ? {} : { chunks: result.chunks }),
-          ...extra,
-          ...(topForStatus.length > 0 ? { top: topForStatus } : {}),
-        }
-        return undefined
-      }
-      const block = formatAutoMemoryRecallBlock(result.hits, {
-        maxChars: settings.maxChars,
-        memoryFile: this.config.memoryFile ?? 'MEMORY.md',
-      })
-      if (block === undefined) {
-        this.lastAutoMemoryRecall = {
-          ...base,
-          outcome: 'budget',
-          queries: queries.length,
-          returned: result.hits.length,
-          durationMs: Date.now() - startedAt,
-          ...(result.rebuilt ? { rebuilt: true } : {}),
-          ...(result.chunks === undefined ? {} : { chunks: result.chunks }),
-          ...extra,
-          top: topForStatus,
-        }
-        this.log('warn', `auto memory recall found ${result.hits.length} hit(s) but none fit the ${settings.maxChars}-character budget; prompt sent without recall`)
-        return undefined
-      }
-      this.lastAutoMemoryRecall = {
-        ...base,
-        outcome: 'injected',
-        queries: queries.length,
-        returned: result.hits.length,
-        injectedHits: block.includedCount,
-        injectedChars: block.chars,
-        durationMs: Date.now() - startedAt,
-        ...(result.rebuilt ? { rebuilt: true } : {}),
-        ...(result.chunks === undefined ? {} : { chunks: result.chunks }),
-        ...extra,
-        top: topForStatus,
-      }
-      this.log('info', `auto memory recall injected: trigger=${item.kind} queries=${queries.length} hits=${block.includedCount}/${result.hits.length} chars=${block.chars} durationMs=${Date.now() - startedAt}`)
-      return block.text
-    } catch (error) {
-      if (timer !== undefined) clearTimeout(timer)
-      this.lastAutoMemoryRecall = {
-        ...base,
-        outcome: 'error',
-        queries: queries.length,
-        durationMs: Date.now() - startedAt,
-        error: clipUtf8(String(error?.message ?? error), 300),
-      }
-      this.log('warn', `auto memory recall skipped due to local error: ${String(error?.message ?? error)}`)
-      return undefined
-    }
-  }
-
-  async #runAutoHistoryRecall(queries, settings, index) {
-    const all = []
-    let indexSummary
-    for (const query of queries) {
-      const result = await index.search({
-        query,
-        topK: Math.min(20, settings.topK * 4 + 4),
-        mode: 'hybrid',
-        minSimilarity: settings.minSimilarity,
-        minScore: settings.minScore,
-      })
-      all.push(...(result.results ?? []))
-      indexSummary = result.index ?? indexSummary
-    }
-    const rawTop = [...all]
-      .sort((left, right) => Number(right.score) - Number(left.score)
-        || Number(right.similarity) - Number(left.similarity)
-        || String(left.id ?? '').localeCompare(String(right.id ?? ''), 'en', { numeric: true }))
-      .slice(0, 3)
-    return {
-      hits: selectAutoHistoryHits(all, {
-        minSimilarity: settings.minSimilarity,
-        minScore: settings.minScore,
-        topK: settings.topK,
-      }),
-      rawTop,
-      index: indexSummary,
-      queryCount: queries.length,
-    }
-  }
-
-  #autoHistoryTop(hits) {
-    return hits.slice(0, 3).map(hit => ({
-      chat: hit.chat ?? hit.chatKey,
-      ...(hit.chatName === undefined ? {} : { chatName: hit.chatName }),
-      messageId: hit.messageId,
-      time: hit.time ?? hit.timeMs,
-      ...(hit.timeIso === undefined ? {} : { timeIso: hit.timeIso }),
-      senderId: hit.senderId,
-      senderName: hit.senderName,
-      ...(hit.isSelf === true ? { isSelf: true } : {}),
-      similarity: hit.similarity,
-      score: hit.score,
-    }))
-  }
-
-  /**
-   * Separate automatic recall over the local history semantic index. It has
-   * its own bounds/status and fails open without affecting memory recall.
-   * @param {{ id?: string, kind?: string, interrupt?: boolean, text?: string }} item
-   */
-  async #autoHistoryRecallForItem(item) {
-    if (item?.kind !== 'digest' && !(item?.kind === 'immediate' && item?.interrupt === true)) return undefined
-    const settings = this.#autoHistoryRecallSettings()
-    const startedAt = Date.now()
-    const base = { at: startedAt, trigger: item.kind }
-    if (!settings.enabled) {
-      this.lastAutoHistoryRecall = { ...base, outcome: 'disabled', queries: 0, durationMs: 0 }
-      return undefined
-    }
-    const index = this.historySemanticIndex
-    if (index === undefined) {
-      this.lastAutoHistoryRecall = {
-        ...base,
-        outcome: 'unavailable',
-        reason: 'index-unavailable',
-        queries: 0,
-        durationMs: Date.now() - startedAt,
-      }
-      return undefined
-    }
-    const queries = autoRecallQueriesForItem(item)
-    if (queries.length === 0) {
-      this.lastAutoHistoryRecall = {
-        ...base,
-        outcome: 'skipped',
-        reason: 'no-substantive-query',
-        queries: 0,
-        durationMs: Date.now() - startedAt,
-      }
-      return undefined
-    }
-    let timer
-    try {
-      const attempt = this.#runAutoHistoryRecall(queries, settings, index)
-      const timeoutPromise = new Promise(resolve => {
-        timer = setTimeout(() => resolve({ timeout: true }), settings.timeoutMs)
-        timer.unref?.()
-      })
-      const outcome = await Promise.race([
-        attempt.then(value => ({ value }), error => ({ error })),
-        timeoutPromise,
-      ])
-      if (timer !== undefined) clearTimeout(timer)
-      if (outcome.timeout === true) {
-        this.lastAutoHistoryRecall = {
-          ...base,
-          outcome: 'timeout',
-          queries: queries.length,
-          durationMs: Date.now() - startedAt,
-          timeoutMs: settings.timeoutMs,
-        }
-        this.log('warn', `auto history recall timed out after ${settings.timeoutMs}ms; prompt sent without history recall (queries=${queries.length})`)
-        return undefined
-      }
-      if (outcome.error !== undefined) throw outcome.error
-      const result = outcome.value
-      const top = this.#autoHistoryTop(result.hits.length > 0 ? result.hits : result.rawTop)
-      const indexExtra = result.index === undefined ? {} : { index: result.index }
-      if (result.hits.length === 0) {
-        this.lastAutoHistoryRecall = {
-          ...base,
-          outcome: 'no-hit',
-          queries: queries.length,
-          returned: 0,
-          durationMs: Date.now() - startedAt,
-          ...indexExtra,
-          ...(top.length > 0 ? { top } : {}),
-        }
-        return undefined
-      }
-      const block = formatAutoHistoryRecallBlock(result.hits, { maxChars: settings.maxChars })
-      if (block === undefined) {
-        this.lastAutoHistoryRecall = {
-          ...base,
-          outcome: 'budget',
-          queries: queries.length,
-          returned: result.hits.length,
-          durationMs: Date.now() - startedAt,
-          ...indexExtra,
-          top,
-        }
-        this.log('warn', `auto history recall found ${result.hits.length} hit(s) but none fit the ${settings.maxChars}-character budget; prompt sent without history recall`)
-        return undefined
-      }
-      this.lastAutoHistoryRecall = {
-        ...base,
-        outcome: 'injected',
-        queries: queries.length,
-        returned: result.hits.length,
-        injectedHits: block.includedCount,
-        injectedChars: block.chars,
-        durationMs: Date.now() - startedAt,
-        ...indexExtra,
-        top,
-      }
-      this.log('info', `auto history recall injected: trigger=${item.kind} queries=${queries.length} hits=${block.includedCount}/${result.hits.length} chars=${block.chars} durationMs=${Date.now() - startedAt}`)
-      return block.text
-    } catch (error) {
-      if (timer !== undefined) clearTimeout(timer)
-      this.lastAutoHistoryRecall = {
-        ...base,
-        outcome: 'error',
-        queries: queries.length,
-        durationMs: Date.now() - startedAt,
-        error: clipUtf8(String(error?.message ?? error), 300),
-      }
-      this.log('warn', `auto history recall skipped due to local error: ${String(error?.message ?? error)}`)
-      return undefined
-    }
-  }
-
-  /**
-   * Automatic, current-chat-only meme recall before an addressed QQ wakeup.
-   * It searches with the current image(s) and/or the cleaned outgoing text;
-   * no image or context from another chat is ever considered. Failures and
-   * timeouts are silent (only a warning log) and leave the prompt unchanged.
-   *
-   * @param {{ kind?: string, interrupt?: boolean, chatKey?: string, messageId?: string,
-   *   text?: string, memeText?: string, attachments?: any[] }} item
-   */
-  async #autoMemeRecallForItem(item) {
-    if (item?.kind !== 'immediate' || item?.interrupt !== true) return undefined
-    const settings = this.#autoMemeRecallSettings()
-    const startedAt = Date.now()
-    const base = { at: startedAt, trigger: item.kind }
-    if (!settings.enabled) {
-      this.lastAutoMemeRecall = { ...base, outcome: 'disabled', queries: 0, durationMs: 0 }
-      return undefined
-    }
-    let chatKey
-    if (isMemeChatKey(item.chatKey)) {
-      chatKey = item.chatKey
-    } else {
-      const keys = extractMemeChatKeys(item.text)
-      if (keys.length === 1) chatKey = keys[0]
-    }
-    if (chatKey === undefined) {
-      this.lastAutoMemeRecall = {
-        ...base,
-        outcome: 'skipped',
-        reason: 'no-single-chat',
-        queries: 0,
-        durationMs: Date.now() - startedAt,
-      }
-      return undefined
-    }
-
-    const imagePaths = []
-    const parsedMessages = parseAutoRecallMessages(item.text)
-    const lastMessage = parsedMessages.length > 0 ? parsedMessages[parsedMessages.length - 1] : undefined
-    for (const attachment of Array.isArray(item.attachments) ? item.attachments : []) {
-      if (attachment?.kind !== 'image') continue
-      let imagePath = typeof attachment.path === 'string' && attachment.path.length > 0 ? attachment.path : undefined
-      if (imagePath === undefined && typeof attachment.id === 'string') {
-        const row = this.domain?.table?.('media')?.get(attachment.id)
-        if (row?.kind === 'image' && row.chatKey === chatKey && row.status === 'downloaded'
-          && typeof row.path === 'string' && row.path.length > 0) {
-          imagePath = row.path
-        }
-      }
-      if (imagePath !== undefined) imagePaths.push(imagePath)
-    }
-    const rawText = item.memeText ?? lastMessage?.text ?? ''
-    const cleanedText = String(rawText)
-      .replace(/\[(?:图片|语音|视频|动画表情|表情|文件[^\]\n]*|合并转发[^\]\n]*|红包[^\]\n]*|位置[^\]\n]*|名片[^\]\n]*|回复[^\]\n]*)\]/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim()
-    const replyExcerpt = lastMessage?.replyExcerpt ?? ''
-    const textQuery = Array.from(`${cleanedText}${cleanedText.length > 0 && replyExcerpt.length > 0 ? '\n' : ''}${replyExcerpt}`).slice(0, 600).join('').trim()
-    const queryCount = imagePaths.length + (textQuery.length > 0 ? 1 : 0)
-    if (queryCount === 0) {
-      this.lastAutoMemeRecall = {
-        ...base,
-        outcome: 'skipped',
-        reason: 'no-image-or-substantive-text',
-        chatKey,
-        queries: 0,
-        durationMs: Date.now() - startedAt,
-      }
-      return undefined
-    }
-
-    let timer
-    try {
-      const gallery = this.getMemeGallery()
-      const attempt = (async () => {
-        const hits = []
-        for (const imagePath of imagePaths) {
-          const result = await gallery.search({
-            chatKey,
-            imagePath,
-            topK: settings.topK,
-            minSimilarity: 0,
-            minScore: settings.imageMinScore,
-            ...(item.messageId === undefined ? {} : { excludeMessageId: item.messageId }),
-          })
-          hits.push(...result.hits)
-        }
-        if (textQuery.length > 0) {
-          const result = await gallery.search({
-            chatKey,
-            query: textQuery,
-            topK: settings.topK,
-            minSimilarity: 0,
-            minScore: settings.textMinScore,
-            ...(item.messageId === undefined ? {} : { excludeMessageId: item.messageId }),
-          })
-          hits.push(...result.hits)
-        }
-        return selectMemeRecallHits(hits, { chatKey, topK: settings.topK })
-      })()
-      const timeoutPromise = new Promise(resolve => {
-        timer = setTimeout(() => resolve({ timeout: true }), settings.timeoutMs)
-        timer.unref?.()
-      })
-      const outcome = await Promise.race([
-        attempt.then(value => ({ value }), error => ({ error })),
-        timeoutPromise,
-      ])
-      if (timer !== undefined) clearTimeout(timer)
-      timer = undefined
-      if (outcome.timeout === true) {
-        this.lastAutoMemeRecall = {
-          ...base,
-          outcome: 'timeout',
-          chatKey,
-          queries: queryCount,
-          durationMs: Date.now() - startedAt,
-          timeoutMs: settings.timeoutMs,
-        }
-        this.log('warn', `auto meme recall timed out after ${settings.timeoutMs}ms; prompt sent without meme recall`)
-        return undefined
-      }
-      if (outcome.error !== undefined) throw outcome.error
-      const hits = outcome.value
-      const top = hits.slice(0, 3).map(hit => ({
-        chatKey: hit.chatKey,
-        messageId: hit.messageId,
-        path: hit.path,
-        similarity: hit.similarity,
-        seenCount: hit.seenCount,
-      }))
-      if (hits.length === 0) {
-        this.lastAutoMemeRecall = {
-          ...base,
-          outcome: 'no-hit',
-          chatKey,
-          queries: queryCount,
-          returned: 0,
-          durationMs: Date.now() - startedAt,
-        }
-        return undefined
-      }
-      const block = formatAutoMemeRecallBlock(hits, { chatKey, maxChars: settings.maxChars })
-      if (block === undefined) {
-        this.lastAutoMemeRecall = {
-          ...base,
-          outcome: 'budget',
-          chatKey,
-          queries: queryCount,
-          returned: hits.length,
-          durationMs: Date.now() - startedAt,
-          top,
-        }
-        this.log('warn', `auto meme recall found ${hits.length} hit(s) but none fit the ${settings.maxChars}-character budget; prompt sent without meme recall`)
-        return undefined
-      }
-      this.lastAutoMemeRecall = {
-        ...base,
-        outcome: 'injected',
-        chatKey,
-        queries: queryCount,
-        returned: hits.length,
-        injectedHits: block.includedCount,
-        injectedChars: block.chars,
-        durationMs: Date.now() - startedAt,
-        top,
-      }
-      this.log('info', `auto meme recall injected: trigger=immediate queries=${queryCount} hits=${block.includedCount}/${hits.length} chars=${block.chars} durationMs=${Date.now() - startedAt}`)
-      return block.text
-    } catch (error) {
-      if (timer !== undefined) clearTimeout(timer)
-      this.lastAutoMemeRecall = {
-        ...base,
-        outcome: 'error',
-        chatKey,
-        queries: queryCount,
-        durationMs: Date.now() - startedAt,
-        error: clipUtf8(String(error?.message ?? error), 300),
-      }
-      this.log('warn', `auto meme recall skipped due to local error: ${String(error?.message ?? error)}`)
-      return undefined
-    }
-  }
-
-  /** Combined history-index + automatic-recall status for operators/tests. */
-  async historySemanticStatus() {
-    const settings = this.#autoHistoryRecallSettings()
-    let index
-    if (this.config.historySemanticEnabled === false) {
-      index = { enabled: false, indexing: false, chunks: 0, messages: 0 }
-    } else if (this.historySemanticIndex === undefined) {
-      index = { enabled: true, indexing: false, chunks: 0, messages: 0, error: 'history semantic index is not initialized' }
-    } else {
-      try {
-        index = { enabled: true, ...(await this.historySemanticIndex.status()) }
-      } catch (error) {
-        index = { enabled: true, indexing: false, chunks: 0, messages: 0, error: clipUtf8(String(error?.message ?? error), 300) }
-      }
-    }
-    return {
-      enabled: this.config.historySemanticEnabled !== false,
-      settings: {
-        autoHistoryRecallEnabled: settings.enabled,
-        topK: settings.topK,
-        minSimilarity: settings.minSimilarity,
-        minScore: settings.minScore,
-        maxChars: settings.maxChars,
-        timeoutMs: settings.timeoutMs,
-      },
-      last: this.lastAutoHistoryRecall ?? null,
-      index,
-    }
-  }
+  /** Per-wake automatic meme recall bridge for the inbox pump; implementation lives in AutoRecallService. */
+  async autoMemeRecallForItem(item) { return await this.autoRecallService.autoMemeRecallForItem(item) }
 
   /**
    * Manual, current-chat-only image search over the independently stored QQ
