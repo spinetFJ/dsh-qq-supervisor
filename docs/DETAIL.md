@@ -1,0 +1,1 @@
+![QQ supervisor settings console](preview.svg)

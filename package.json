@@ -17,6 +17,7 @@
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
+    "docs",
     "README.md",
     "AGENT_DEPLOYMENT.md",
     "owner-qq.example.txt",

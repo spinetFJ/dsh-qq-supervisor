@@ -1,11 +1,19 @@
 /**
  * Browser half of @local/dsh-qq-supervisor.
  *
- * Registers one settings.section ("QQ 总控") where every prompt this plugin
- * injects can be edited: each persona slot (the four built-in presets and
- * Custom), the operating rules, and the memory template. The form uses the
- * official ConfigFormController (`configForms`) and only volatile Config
- * fields, so saving does not remount the QQ runtime.
+ * Registers one settings.section ("QQ 总控") rendered as a nine-tab settings
+ * console plus a first-install setup guide. Every editable control writes only
+ * volatile Config fields through the official ConfigFormController
+ * (`configForms`), so saving never remounts the QQ runtime. Which fields are
+ * editable is gated by the Host: GET /qq-supervisor/workspace/setup-status
+ * answers `liveFields` (the actual volatile set); when that endpoint is absent
+ * (older Host) the client falls back to the legacy 17-field list and shows
+ * everything else read-only. Non-volatile connection fields are display-only
+ * and never enter form.mutate ops — writing them would restart the plugin.
+ *
+ * Controls are copied from the DSH host sources (SegmentedTabs, Switch,
+ * DeveloperToolsRow, FoldSection, settings-form fields, ModelListEditor rows)
+ * with qq-supervisor- prefixed classes; no host UI package is required.
  *
  * This file is intentionally a plain lazy-CJS client module: third-party
  * packages do not get DSH's TypeScript client build pipeline.
@@ -26,9 +34,164 @@ window.__ModuleLoader__.load({
       { id: 'custom', label: 'presetCustom', desc: 'presetCustomDesc', field: 'personaPrompt' },
     ]
 
+    /**
+     * Volatile fields of the pre-expansion Host. Used only when the
+     * setup-status endpoint is missing or does not answer liveFields.
+     */
+    const LEGACY_LIVE_FIELDS = [
+      'personaPreset',
+      'personaPrompt',
+      'personaDefaultPrompt',
+      'personaWhaleTsunderePrompt',
+      'personaWhaleLivePrompt',
+      'personaWhaleMusumePrompt',
+      'operatingPrompt',
+      'memoryPrompt',
+      'remindMissingSend',
+      'styleGateEnabled',
+      'styleMaxChars',
+      'styleMaxConsecutiveText',
+      'memoryMaxBytes',
+      'autoMemoryRecallEnabled',
+      'autoMemoryRecallSlangEnabled',
+      'autoHistoryRecallEnabled',
+      'stickerDir',
+    ]
+
+    /** localStorage key remembering a manual collapse of the setup guide. */
+    const GUIDE_DISMISS_KEY = 'qq-supervisor-setup-guide-dismissed'
+
+    /**
+     * Connection fields are baked into the running plugin: writing any of them
+     * through the settings form would remount the runtime and drop the live
+     * QQ connection. They are display-only on the Connection tab and this list
+     * is a second fence in case a future edit wires one up by mistake.
+     */
+    const BAKED_FIELDS = [
+      'transport', 'listenHost', 'listenPort', 'listenPath', 'wsUrl',
+      'tokenEnv', 'token', 'expectedSelfId',
+      'heartbeatIntervalMs', 'heartbeatTimeoutMs', 'reconnectMinMs', 'reconnectMaxMs',
+      'cwd', 'historyFile', 'mediaDir', 'memeGalleryDir',
+    ]
+
+    /**
+     * Field metadata for every tunable the console shows. `def` mirrors
+     * src/config.js DEFAULT_CONFIG (placeholder + empty-draft reset target);
+     * min/max/integer mirror the schema bounds so an invalid draft blocks the
+     * save without rewriting what the user typed. Labels/hints resolve through
+     * the inline dictionary as `field_<name>` / `hint_<name>`.
+     */
+    const FIELDS = {
+      // QQ behavior
+      digestIntervalMs: { type: 'number', def: 300000, min: 1000, max: 86400000, integer: true },
+      digestAfterSendIntervalMs: { type: 'number', def: 30000, min: 1000, max: 86400000, integer: true },
+      digestMaxBytes: { type: 'number', def: 60000, min: 512, max: 1048576, integer: true },
+      pokeDebounceMs: { type: 'number', def: 3000, min: 0, max: 60000, integer: true },
+      maxMessageChars: { type: 'number', def: 1800, min: 100, max: 10000, integer: true },
+      reactionSyncEnabled: { type: 'boolean', def: true },
+      autoAcceptGroupInvites: { type: 'boolean', def: true },
+      remindMissingSend: { type: 'boolean', def: true },
+      fileSendMaxBytes: { type: 'number', def: 104857600, min: 1024, max: 2147483648, integer: true },
+      fileSendTimeoutMs: { type: 'number', def: 120000, min: 5000, max: 1800000, integer: true },
+      styleGateEnabled: { type: 'boolean', def: false },
+      styleMaxChars: { type: 'number', def: 40, min: 20, max: 200, integer: true },
+      styleMaxConsecutiveText: { type: 'number', def: 3, min: 1, max: 10, integer: true },
+      // Prompts & memory budgets
+      memoryMaxBytes: { type: 'number', def: 262144, min: 1024, max: 4194304, integer: true },
+      personaPromptMaxBytes: { type: 'number', def: 8192, min: 256, max: 262144, integer: true },
+      personaMaxBytes: { type: 'number', def: 65536, min: 1024, max: 4194304, integer: true },
+      memoryPromptMaxBytes: { type: 'number', def: 8192, min: 256, max: 262144, integer: true },
+      // Access lists
+      allowUsers: { type: 'list', def: [] },
+      allowGroups: { type: 'list', def: [] },
+      denyUsers: { type: 'list', def: [] },
+      denyGroups: { type: 'list', def: [] },
+      // Recall switches
+      autoMemoryRecallEnabled: { type: 'boolean', def: true },
+      autoMemoryRecallSlangEnabled: { type: 'boolean', def: true },
+      autoHistoryRecallEnabled: { type: 'boolean', def: true },
+      autoMemeRecallEnabled: { type: 'boolean', def: true },
+      memeGalleryEnabled: { type: 'boolean', def: true },
+      historySemanticEnabled: { type: 'boolean', def: true },
+      sessionCompletionSummaryChars: { type: 'number', def: 600, min: 80, max: 4000, integer: true },
+      // Recall tuning
+      autoMemoryRecallTopK: { type: 'number', def: 3, min: 1, max: 5, integer: true },
+      autoMemoryRecallMinSimilarity: { type: 'number', def: 0.55, min: 0.45, max: 0.95 },
+      autoMemoryRecallMinScore: { type: 'number', def: 0.5, min: 0.3, max: 0.95 },
+      autoMemoryRecallMaxChars: { type: 'number', def: 1600, min: 400, max: 4000, integer: true },
+      autoMemoryRecallTimeoutMs: { type: 'number', def: 3000, min: 500, max: 15000, integer: true },
+      autoMemoryRecallSlangTopK: { type: 'number', def: 1, min: 1, max: 2, integer: true },
+      autoMemoryRecallSlangMinSimilarity: { type: 'number', def: 0.45, min: 0.35, max: 0.95 },
+      autoMemoryRecallSlangMinScore: { type: 'number', def: 0.5, min: 0.3, max: 0.95 },
+      autoHistoryRecallTopK: { type: 'number', def: 2, min: 1, max: 5, integer: true },
+      autoHistoryRecallMinSimilarity: { type: 'number', def: 0.58, min: 0.45, max: 0.95 },
+      autoHistoryRecallMinScore: { type: 'number', def: 0.55, min: 0.3, max: 0.95 },
+      autoHistoryRecallMaxChars: { type: 'number', def: 1600, min: 400, max: 4000, integer: true },
+      autoMemeRecallTopK: { type: 'number', def: 2, min: 1, max: 5, integer: true },
+      autoMemeRecallMaxChars: { type: 'number', def: 1600, min: 400, max: 4000, integer: true },
+      autoMemeRecallTimeoutMs: { type: 'number', def: 15000, min: 200, max: 60000, integer: true },
+      autoMemeRecallImageMinScore: { type: 'number', def: 0.78, min: 0, max: 1 },
+      autoMemeRecallTextMinScore: { type: 'number', def: 0.5, min: 0, max: 1 },
+      // Media & stickers
+      mediaDownload: { type: 'boolean', def: true },
+      mediaDownloadAmbient: { type: 'boolean', def: false },
+      mediaMaxBytes: { type: 'number', def: 52428800, min: 1024, max: 536870912, integer: true },
+      mediaTimeoutMs: { type: 'number', def: 30000, min: 1000, max: 300000, integer: true },
+      stickerDir: { type: 'text', def: '.qq-stickers', required: true },
+      stickerMaxBytes: { type: 'number', def: 8388608, min: 1024, max: 134217728, integer: true },
+      stickerMaxCount: { type: 'number', def: 200, min: 1, max: 10000, integer: true },
+      memeGalleryCaptureAmbient: { type: 'boolean', def: true },
+      localDocsDir: { type: 'text', def: '资料' },
+      localDocsFiles: { type: 'list', def: ['群梗摘录.md'] },
+      slangFile: { type: 'text', def: '群梗摘录.md' },
+      memoryEmbeddingModelDir: { type: 'text', def: 'E:/models/qq-memory-embedding' },
+      stickerEmbeddingModelDir: { type: 'text', def: 'E:/models/qq-sticker-qwen3vl' },
+      stickerEmbeddingPython: { type: 'text', def: 'E:/models/qq-sticker-vl/venv/Scripts/python.exe' },
+      stickerEmbeddingIndexFile: { type: 'text', def: 'E:/models/qq-sticker-vl/sticker-index.json' },
+    }
+
+    /**
+     * The nine console tabs. `fields` is the tab's save group: dirty state,
+     * form.mutate ops and reset are computed per tab over exactly these names.
+     * Persona prompt texts and the two prompt templates are handled by their
+     * dedicated editors and listed here so gating covers them too.
+     */
+    const TAB_DEFS = [
+      { id: 'overview', fields: [] },
+      {
+        id: 'persona',
+        fields: ['personaPreset', 'personaPrompt', 'personaDefaultPrompt', 'personaWhaleTsunderePrompt', 'personaWhaleLivePrompt', 'personaWhaleMusumePrompt'],
+      },
+      { id: 'prompts', fields: ['operatingPrompt', 'memoryPrompt', 'memoryMaxBytes', 'personaPromptMaxBytes', 'personaMaxBytes', 'memoryPromptMaxBytes'] },
+      {
+        id: 'behavior',
+        fields: ['digestIntervalMs', 'digestAfterSendIntervalMs', 'digestMaxBytes', 'pokeDebounceMs', 'maxMessageChars',
+          'reactionSyncEnabled', 'autoAcceptGroupInvites', 'remindMissingSend', 'fileSendMaxBytes', 'fileSendTimeoutMs',
+          'styleGateEnabled', 'styleMaxChars', 'styleMaxConsecutiveText'],
+      },
+      { id: 'access', fields: ['allowUsers', 'allowGroups', 'denyUsers', 'denyGroups'] },
+      {
+        id: 'recall',
+        fields: ['autoMemoryRecallEnabled', 'autoMemoryRecallSlangEnabled', 'autoHistoryRecallEnabled', 'autoMemeRecallEnabled', 'memeGalleryEnabled',
+          'autoMemoryRecallTopK', 'autoMemoryRecallMinSimilarity', 'autoMemoryRecallMinScore', 'autoMemoryRecallMaxChars', 'autoMemoryRecallTimeoutMs',
+          'autoMemoryRecallSlangTopK', 'autoMemoryRecallSlangMinSimilarity', 'autoMemoryRecallSlangMinScore',
+          'autoHistoryRecallTopK', 'autoHistoryRecallMinSimilarity', 'autoHistoryRecallMinScore', 'autoHistoryRecallMaxChars',
+          'autoMemeRecallTopK', 'autoMemeRecallMaxChars', 'autoMemeRecallTimeoutMs', 'autoMemeRecallImageMinScore', 'autoMemeRecallTextMinScore',
+          'historySemanticEnabled', 'sessionCompletionSummaryChars'],
+      },
+      {
+        id: 'media',
+        fields: ['mediaDownload', 'mediaDownloadAmbient', 'mediaMaxBytes', 'mediaTimeoutMs', 'stickerDir', 'stickerMaxBytes', 'stickerMaxCount',
+          'memeGalleryCaptureAmbient', 'localDocsDir', 'localDocsFiles', 'slangFile',
+          'memoryEmbeddingModelDir', 'stickerEmbeddingModelDir', 'stickerEmbeddingPython', 'stickerEmbeddingIndexFile'],
+      },
+      { id: 'workspace', fields: [] },
+      { id: 'connection', fields: [] },
+    ]
+
     const zh = {
       title: 'QQ 总控',
-      description: '工作区、人格、总控操作规则、记忆模板和表情包缓存目录都在这里编辑。保存后从下一条模型消息起生效。',
+      description: '九页设置控制台：概览与安装引导、人格、提示词与记忆、QQ 行为、访问权限、召回与搜索、媒体与表情包、工作区、连接信息。可热改项保存后从下一条模型消息起生效；只读项在 cordis.patch.yml 修改并重载插件。',
       personaSection: '人格提示词',
       presetLabel: '人格预设',
       presetHint: '选择当前生效的人格槽位。每个内置预设和「自定义」各有独立提示词，都可以在这里修改。',
@@ -119,11 +282,227 @@ window.__ModuleLoader__.load({
       loading: '正在加载设置…',
       unavailable: 'QQ 总控插件当前未运行，暂时无法修改设置。',
       mirrorNote: 'PERSONA.md 会在人格变化时同步为镜像；在工作区里直接编辑它也会写回当前人格槽位。',
+      // Console chrome
+      tabsLabel: 'QQ 总控设置标签页',
+      tabOverview: '概览',
+      tabPersona: '人格',
+      tabPrompts: '提示词与记忆',
+      tabBehavior: 'QQ 行为',
+      tabAccess: '访问权限',
+      tabRecall: '召回与搜索',
+      tabMedia: '媒体与表情包',
+      tabWorkspace: '工作区',
+      tabConnection: '连接信息',
+      discard: '撤销修改',
+      discarded: '已撤销本页未保存的修改。',
+      invalidNumber: '请输入有效数字。',
+      invalidInteger: '请输入整数。',
+      invalidRange: '数值超出范围：{min} – {max}。',
+      fieldLocked: '更新插件后可编辑',
+      fieldLockedHint: '此字段在当前运行的插件版本里不是热改项：显示的是当前值，更新插件后即可在这里编辑。',
+      legacyNotice: '当前宿主未提供实时字段清单，按旧版可热改字段列表开放编辑；其余字段只读。',
+      statusLoading: '状态加载中…',
+      statusUnavailable: '状态接口不可用（插件可能未运行或版本较旧），以下展示静态信息。',
+      connConnected: 'OneBot 已连接',
+      connDisconnected: 'OneBot 未连接',
+      connUnknown: '连接状态未知',
+      // Overview
+      overviewStatusTitle: '运行状态',
+      overviewRefresh: '刷新状态',
+      statOnebot: 'OneBot 连接',
+      statSelfId: '登录 QQ 号',
+      statWorkspace: '工作区',
+      statPersona: '当前人格',
+      statWorker: '本地模型 worker',
+      statArchive: '归档消息数',
+      statBacklog: '待汇总消息',
+      workerRunning: '预热中',
+      workerReady: '已就绪',
+      workerIdle: '未启动',
+      valueUnknown: '—',
+      valueYes: '是',
+      valueNo: '否',
+      guideTitle: '首次安装引导',
+      guideIntro: '按下面四步接通 QQ；完成一项会点亮一项。全部完成后这份清单会自动收起。',
+      guideDismiss: '收起引导',
+      guideExpand: '展开安装引导',
+      guideStep1Title: '配置 NapCat 反向 WebSocket',
+      guideStep1Body: '在 NapCat 的网络配置里新建「WebSocket 客户端」（反向 WS），地址填 ws://127.0.0.1:6199/ws（以连接信息页显示为准），访问令牌与连接信息页的令牌来源一致。',
+      guideStep2Title: '确认工作区',
+      guideStep2Body: '到「工作区」页确认根目录；需要换目录时用迁移按钮，记忆和缓存会一起搬过去。',
+      guideStep3Title: '选择人格',
+      guideStep3Body: '到「人格」页挑一个预设，或使用自定义槽位写下你自己的人设。',
+      guideStep4Title: '发一条测试消息',
+      guideStep4Body: '用主人 QQ 私聊机器人（或在群里 @ 它）发一句话，收到回复即接通。',
+      guideOpenTab: '前往',
+      guideDone: '已完成',
+      guideTodo: '待办',
+      guideAllDone: '四步全部完成，QQ 总控已就绪。',
+      // Groups
+      promptsBudgetGroup: '容量上限',
+      behaviorDigestGroup: '消息汇总与节奏',
+      behaviorSendGroup: '发送与提醒',
+      styleGateGroup: '风格闸（可选硬限制）',
+      styleGateGroupHint: '默认关闭。开启后超长文本（STYLE_TOO_LONG）和连续刷屏（STYLE_TOO_MANY）会被硬拦截。',
+      accessHint: '四个名单都留空 = 不限制。deny 名单优先于 allow：先拒绝，再检查白名单。改动保存后立即生效。',
+      recallSwitchGroup: '自动召回开关',
+      recallAdvancedGroup: '高级调优',
+      recallAdvancedHint: '阈值与预算通常无需改动；调高相似度/分数更严格，调低召回更多。折叠不影响已填写的草稿。',
+      mediaDownloadGroup: '附件下载',
+      mediaStickerGroup: '表情包缓存',
+      mediaGalleryGroup: '梗图库与资料',
+      modelPathsGroup: '本地模型路径',
+      modelPathsWarning: '修改这些路径会重启本地模型 worker（显存短暂波动）；请确认路径真实存在后再保存。',
+      listAdd: '添加一行',
+      listRemove: '删除此行',
+      listEmpty: '（空 = 不限制/使用默认）',
+      listRowAria: '第 {n} 行',
+      // Connection tab
+      connectionTitle: '连接信息（只读）',
+      connectionHint: '这些项在 cordis.patch.yml 修改，重载插件后生效；本页绝不写它们，避免打断正在运行的 QQ 连接。',
+      connTransport: '连接方向',
+      connTransportServer: 'server（NapCat 反向 WS 连入）',
+      connTransportClient: 'client（插件主动连出）',
+      connListenHost: '监听地址',
+      connListenPort: '监听端口',
+      connListenPath: 'WS 路径',
+      connWsUrl: '正向 WS 地址',
+      connExpectedSelfId: '期望登录 QQ 号',
+      connTokenSource: '访问令牌来源',
+      connTokenEnv: '环境变量 {name}',
+      connTokenConfig: '配置文件字面量',
+      connTokenNone: '未设置（不校验令牌）',
+      napcatGuideTitle: 'NapCat 配置指引',
+      napcatGuideBody: 'NapCat → 网络配置 → 新建「WebSocket 客户端」：URL 填上方监听地址+端口+路径拼出的 ws:// 地址；消息格式 array；重连间隔 5 秒；若设置了令牌，两边保持一致。保存并启用后，本页顶部徽章会变为已连接。',
+      // Field labels
+      field_digestIntervalMs: '群消息汇总间隔（毫秒）',
+      field_digestAfterSendIntervalMs: '发送后加速汇总间隔（毫秒）',
+      field_digestMaxBytes: '单次汇总最大字节数',
+      field_pokeDebounceMs: '戳一戳合并窗口（毫秒）',
+      field_maxMessageChars: '单条 QQ 消息最大字符数',
+      field_reactionSyncEnabled: '同步表情回应',
+      field_autoAcceptGroupInvites: '自动接受主人转发的群邀请',
+      field_remindMissingSend: '漏发 QQ 提醒',
+      field_fileSendMaxBytes: '发送文件大小上限（字节）',
+      field_fileSendTimeoutMs: '文件上传超时（毫秒）',
+      field_styleGateEnabled: '启用风格闸',
+      field_styleMaxChars: '单条文本字数上限',
+      field_styleMaxConsecutiveText: '连续文本条数上限',
+      field_memoryMaxBytes: 'MEMORY.md 大小上限（字节）',
+      field_personaPromptMaxBytes: '人格注入提示词上限（字节）',
+      field_personaMaxBytes: '人格编辑大小上限（字节）',
+      field_memoryPromptMaxBytes: '记忆注入提示词上限（字节）',
+      field_allowUsers: '用户白名单',
+      field_allowGroups: '群白名单',
+      field_denyUsers: '用户黑名单',
+      field_denyGroups: '群黑名单',
+      field_autoMemoryRecallEnabled: '自动记忆召回',
+      field_autoMemoryRecallSlangEnabled: '群梗参与自动召回',
+      field_autoHistoryRecallEnabled: '自动历史召回',
+      field_autoMemeRecallEnabled: '自动梗图召回',
+      field_memeGalleryEnabled: '梗图库',
+      field_historySemanticEnabled: '历史语义索引',
+      field_sessionCompletionSummaryChars: '会话完成通知预览字数',
+      field_autoMemoryRecallTopK: '记忆召回条数',
+      field_autoMemoryRecallMinSimilarity: '记忆语义相似度下限',
+      field_autoMemoryRecallMinScore: '记忆混合分下限',
+      field_autoMemoryRecallMaxChars: '记忆召回块字符预算',
+      field_autoMemoryRecallTimeoutMs: '记忆召回等待（毫秒）',
+      field_autoMemoryRecallSlangTopK: '群梗优先槽位',
+      field_autoMemoryRecallSlangMinSimilarity: '群梗语义相似度下限',
+      field_autoMemoryRecallSlangMinScore: '群梗混合分下限',
+      field_autoHistoryRecallTopK: '历史召回条数',
+      field_autoHistoryRecallMinSimilarity: '历史语义相似度下限',
+      field_autoHistoryRecallMinScore: '历史混合分下限',
+      field_autoHistoryRecallMaxChars: '历史召回块字符预算',
+      field_autoMemeRecallTopK: '梗图召回张数',
+      field_autoMemeRecallMaxChars: '梗图召回块字符预算',
+      field_autoMemeRecallTimeoutMs: '梗图召回等待（毫秒）',
+      field_autoMemeRecallImageMinScore: '以图搜图分数下限',
+      field_autoMemeRecallTextMinScore: '以文搜图分数下限',
+      field_mediaDownload: '下载 QQ 附件',
+      field_mediaDownloadAmbient: '预下载未 @ 消息附件',
+      field_mediaMaxBytes: '单个附件大小上限（字节）',
+      field_mediaTimeoutMs: '附件下载超时（毫秒）',
+      field_stickerDir: '表情包缓存目录',
+      field_stickerMaxBytes: '单个表情包大小上限（字节）',
+      field_stickerMaxCount: '表情包缓存数量上限',
+      field_memeGalleryCaptureAmbient: '收录未 @ 消息图片进梗图库',
+      field_localDocsDir: '本地资料目录',
+      field_localDocsFiles: '额外资料文件',
+      field_slangFile: '群梗表文件',
+      field_memoryEmbeddingModelDir: '记忆嵌入模型目录',
+      field_stickerEmbeddingModelDir: '表情包 VL 模型目录',
+      field_stickerEmbeddingPython: 'VL worker Python 路径',
+      field_stickerEmbeddingIndexFile: '表情包向量索引文件',
+      field_memeGalleryDir: '梗图库目录（只读）',
+      // Field hints
+      hint_digestIntervalMs: '未 @ 的群消息缓冲后按此间隔汇总投递。默认 300000（5 分钟）。',
+      hint_digestAfterSendIntervalMs: '成功发出 QQ 消息后，下一次汇总提前到这个间隔；比常规间隔短才有效果。默认 30000。',
+      hint_digestMaxBytes: '一次汇总信封的 UTF-8 字节上限，超出部分等下一轮。默认 60000。',
+      hint_pokeDebounceMs: '同一发送者同一会话的连续戳一戳在窗口内合并；0 只关闭内存去抖。默认 3000。',
+      hint_maxMessageChars: '外发 QQ 消息每段的最大码点数，超长自动分段。默认 1800。',
+      hint_reactionSyncEnabled: '每次被唤醒时顺带刷新最近消息的表情回应（有界的 get_msg 调用，不做周期扫描）。',
+      hint_autoAcceptGroupInvites: '主人私聊或单独 @ 转发的 qun.invite 卡片自动接受；关闭后仍可手动 accept_group_invite。',
+      hint_remindMissingSend: '一轮结束却没有成功发 QQ 时补一条提醒；提醒轮不再触发提醒，不影响其它会话。',
+      hint_fileSendMaxBytes: 'qq_chat send_file 接受的本地文件大小上限。默认 104857600（100 MiB）。',
+      hint_fileSendTimeoutMs: '文件上传 RPC 超时；上传远慢于普通文本。默认 120000。',
+      hint_styleGateEnabled: '默认关闭；开启后恢复可选的字数/连发硬闸。',
+      hint_styleMaxChars: '豁免 URL 和文件路径后的计数上限，20–200。默认 40。',
+      hint_styleMaxConsecutiveText: '同一会话连续文本条数上限，1–10；纯表情包和文件不计。默认 3。',
+      hint_memoryMaxBytes: '记忆工具与工作区编辑接受的 MEMORY.md 字节上限；不控制系统提示注入量。默认 262144。',
+      hint_personaPromptMaxBytes: '渲染进系统提示的人格前缀字节上限。默认 8192。',
+      hint_personaMaxBytes: 'qq_persona 编辑与镜像文件接受的人格字节上限。默认 65536。',
+      hint_memoryPromptMaxBytes: 'MEMORY.md 注入系统提示的字节上限。默认 8192。',
+      hint_allowUsers: '非空时只有这些 QQ 号能触达总控。',
+      hint_allowGroups: '非空时只有这些群的消息能触达总控。',
+      hint_denyUsers: '这些 QQ 号始终被忽略，优先于白名单。',
+      hint_denyGroups: '这些群始终被忽略，优先于白名单。',
+      hint_autoMemoryRecallEnabled: '每次正常 QQ 唤醒自动召回高置信记忆片段；无命中不注入，纯本地。',
+      hint_autoMemoryRecallSlangEnabled: '允许群梗表参与自动召回；关闭不影响 MEMORY.md 召回。',
+      hint_autoHistoryRecallEnabled: '自动召回聊天归档里的高置信旧消息；与记忆召回相互独立。',
+      hint_autoMemeRecallEnabled: '被 @ 唤醒时按图/文相似度召回见过的梗图，仅作参考不自动发送。',
+      hint_memeGalleryEnabled: '收录 QQ 图片进独立梗图库并启用图文召回与 qq_meme 工具。',
+      hint_historySemanticEnabled: '为全量聊天归档建本地语义索引；后台回填，不改写源归档。',
+      hint_sessionCompletionSummaryChars: '普通会话完成通知里最新回复预览的最大码点数。默认 600。',
+      hint_autoMemoryRecallTopK: '每次唤醒最多注入的记忆命中数（1–5）。默认 3。',
+      hint_autoMemoryRecallMinSimilarity: '记忆召回语义余弦下限，与混合分需同时通过。默认 0.55。',
+      hint_autoMemoryRecallMinScore: '记忆召回混合分下限（0.85*语义+0.15*关键词）。默认 0.5。',
+      hint_autoMemoryRecallMaxChars: '整块自动召回的字符预算，放不下的命中整条省略。默认 1600。',
+      hint_autoMemoryRecallTimeoutMs: '唤醒等待召回的最长时间，超时放行不阻塞回复。默认 3000。',
+      hint_autoMemoryRecallSlangTopK: '为合格群梗命中预留的优先槽位（1–2），总数不变。默认 1。',
+      hint_autoMemoryRecallSlangMinSimilarity: '群梗专属语义下限。默认 0.45。',
+      hint_autoMemoryRecallSlangMinScore: '群梗专属混合分下限（精确词条 lexical 满分）。默认 0.5。',
+      hint_autoHistoryRecallTopK: '每次唤醒最多注入的归档命中数（1–5）。默认 2。',
+      hint_autoHistoryRecallMinSimilarity: '历史召回语义余弦下限。默认 0.58。',
+      hint_autoHistoryRecallMinScore: '历史召回混合分下限。默认 0.55。',
+      hint_autoHistoryRecallMaxChars: '历史召回块字符预算，超长命中截断。默认 1600。',
+      hint_autoMemeRecallTopK: '自动梗图召回最多注入的不同图片数（1–5）。默认 2。',
+      hint_autoMemeRecallMaxChars: '梗图召回块字符预算。默认 1600。',
+      hint_autoMemeRecallTimeoutMs: '梗图召回等待预算（含共享 worker 预热）。默认 15000。',
+      hint_autoMemeRecallImageMinScore: '收到图片时以图搜图的最低分。默认 0.78。',
+      hint_autoMemeRecallTextMinScore: '按消息文本搜图的最低分。默认 0.50。',
+      hint_mediaDownload: '被 @ 消息的图片/文件自动下载。',
+      hint_mediaDownloadAmbient: '未 @ 群消息的附件也预下载；关闭则留给 qq_media 按需取。',
+      hint_mediaMaxBytes: '单个下载附件的字节上限。默认 52428800（50 MiB）。',
+      hint_mediaTimeoutMs: '单个附件下载超时。默认 30000。',
+      hint_stickerDir: '相对总控工作区或绝对路径；修改会把旧缓存自动搬过去。默认 .qq-stickers。',
+      hint_stickerMaxBytes: '缓存与发送单个表情包的字节上限。默认 8388608（8 MiB）。',
+      hint_stickerMaxCount: '缓存保留的表情包数量上限。默认 200。',
+      hint_memeGalleryCaptureAmbient: '未 @ 群消息里的图片也下载并索引进梗图库；只针对图片。',
+      hint_localDocsDir: 'qq_local_docs 按需检索的资料目录（相对工作区或绝对路径），不进提示词。默认「资料」。',
+      hint_localDocsFiles: '随资料目录一起索引的额外文件列表。默认包含 群梗摘录.md。',
+      hint_slangFile: '群梗 Markdown 表文件（词条/含义两列）；留空关闭群梗源。默认 群梗摘录.md。',
+      hint_memoryEmbeddingModelDir: '量化 ONNX 嵌入模型目录，须已存在完整文件；离线运行不下载。',
+      hint_stickerEmbeddingModelDir: 'Qwen3-VL-Embedding-2B 本地完整 checkpoint 目录；worker 离线不下载。',
+      hint_stickerEmbeddingPython: 'VL worker 的 Python/venv 解释器路径；不可用时表情包增删发不受影响。',
+      hint_stickerEmbeddingIndexFile: '表情包向量 JSON 缓存；缺失会在下次搜索时重建。',
+      hint_memeGalleryDir: '梗图库根目录（images/ + gallery.json + 向量索引）。在 cordis.patch.yml 修改，重载生效。',
     }
 
     const en = {
       title: 'QQ supervisor',
-      description: 'Edit the workspace, persona, operating rules, memory template, and sticker cache directory here. Saving takes effect from the next model step.',
+      description: 'A nine-tab settings console: overview with a setup guide, persona, prompts & memory, QQ behavior, access, recall & search, media & stickers, workspace, and connection info. Live-editable fields apply from the next model step; read-only fields change in cordis.patch.yml with a plugin reload.',
       personaSection: 'Persona prompts',
       presetLabel: 'Persona preset',
       presetHint: 'Choose the persona slot that is active. Each built-in preset and Custom has its own prompt, editable here.',
@@ -214,15 +593,232 @@ window.__ModuleLoader__.load({
       loading: 'Loading settings…',
       unavailable: 'The QQ supervisor is not running, so its settings are unavailable right now.',
       mirrorNote: 'PERSONA.md is synced whenever the persona changes; editing it directly in the workspace also writes back to the active persona slot.',
+      // Console chrome
+      tabsLabel: 'QQ supervisor settings tabs',
+      tabOverview: 'Overview',
+      tabPersona: 'Persona',
+      tabPrompts: 'Prompts & memory',
+      tabBehavior: 'QQ behavior',
+      tabAccess: 'Access',
+      tabRecall: 'Recall & search',
+      tabMedia: 'Media & stickers',
+      tabWorkspace: 'Workspace',
+      tabConnection: 'Connection',
+      discard: 'Discard changes',
+      discarded: 'Unsaved changes on this tab were discarded.',
+      invalidNumber: 'Enter a valid number.',
+      invalidInteger: 'Enter a whole number.',
+      invalidRange: 'Out of range: {min} – {max}.',
+      fieldLocked: 'Editable after a plugin update',
+      fieldLockedHint: 'This field is not live-editable in the running plugin version: the current value is shown, and it becomes editable here after updating the plugin.',
+      legacyNotice: 'This Host does not publish its live-field list; editing follows the legacy live-editable set and everything else is read-only.',
+      statusLoading: 'Loading status…',
+      statusUnavailable: 'The status endpoint is unavailable (the plugin may be stopped or older); static information is shown below.',
+      connConnected: 'OneBot connected',
+      connDisconnected: 'OneBot disconnected',
+      connUnknown: 'Connection unknown',
+      // Overview
+      overviewStatusTitle: 'Runtime status',
+      overviewRefresh: 'Refresh status',
+      statOnebot: 'OneBot connection',
+      statSelfId: 'Logged-in QQ id',
+      statWorkspace: 'Workspace',
+      statPersona: 'Active persona',
+      statWorker: 'Local model worker',
+      statArchive: 'Archived messages',
+      statBacklog: 'Pending digest messages',
+      workerRunning: 'prewarming',
+      workerReady: 'ready',
+      workerIdle: 'not started',
+      valueUnknown: '—',
+      valueYes: 'yes',
+      valueNo: 'no',
+      guideTitle: 'First-install guide',
+      guideIntro: 'Connect QQ in four steps; each finished step lights up. The checklist hides itself once everything is done.',
+      guideDismiss: 'Collapse guide',
+      guideExpand: 'Expand setup guide',
+      guideStep1Title: 'Configure the NapCat reverse WebSocket',
+      guideStep1Body: 'In NapCat network settings add a "WebSocket Client" (reverse WS) pointing at ws://127.0.0.1:6199/ws (the Connection tab shows the exact address); keep the access token consistent with the token source shown there.',
+      guideStep2Title: 'Confirm the workspace',
+      guideStep2Body: 'Check the root directory on the Workspace tab; use the migrate button to move it — memory and caches move along.',
+      guideStep3Title: 'Pick a persona',
+      guideStep3Body: 'Choose a preset on the Persona tab, or write your own character in the Custom slot.',
+      guideStep4Title: 'Send a test message',
+      guideStep4Body: 'From the owner QQ account, DM the bot (or @ it in a group). A reply means everything is connected.',
+      guideOpenTab: 'Open',
+      guideDone: 'done',
+      guideTodo: 'todo',
+      guideAllDone: 'All four steps are complete — the QQ supervisor is ready.',
+      // Groups
+      promptsBudgetGroup: 'Size limits',
+      behaviorDigestGroup: 'Digests & pacing',
+      behaviorSendGroup: 'Sending & reminders',
+      styleGateGroup: 'Style gate (optional hard limits)',
+      styleGateGroupHint: 'Off by default. When enabled, over-long text (STYLE_TOO_LONG) and consecutive-text floods (STYLE_TOO_MANY) are hard-blocked.',
+      accessHint: 'All four lists empty = unrestricted. Deny lists win over allow lists: denial is checked first, then the allowlists. Changes apply immediately after saving.',
+      recallSwitchGroup: 'Automatic recall switches',
+      recallAdvancedGroup: 'Advanced tuning',
+      recallAdvancedHint: 'Thresholds and budgets rarely need changes; higher similarity/score is stricter, lower recalls more. Folding keeps your drafts.',
+      mediaDownloadGroup: 'Attachment downloads',
+      mediaStickerGroup: 'Sticker cache',
+      mediaGalleryGroup: 'Meme gallery & references',
+      modelPathsGroup: 'Local model paths',
+      modelPathsWarning: 'Changing these paths restarts the local model worker (brief VRAM churn); make sure the paths exist before saving.',
+      listAdd: 'Add a row',
+      listRemove: 'Remove this row',
+      listEmpty: '(empty = unrestricted / default)',
+      listRowAria: 'Row {n}',
+      // Connection tab
+      connectionTitle: 'Connection info (read-only)',
+      connectionHint: 'These items change in cordis.patch.yml and take effect after a plugin reload; this page never writes them, so a running QQ connection is never interrupted.',
+      connTransport: 'Direction',
+      connTransportServer: 'server (NapCat dials in, reverse WS)',
+      connTransportClient: 'client (the plugin dials out)',
+      connListenHost: 'Listen host',
+      connListenPort: 'Listen port',
+      connListenPath: 'WS path',
+      connWsUrl: 'Forward WS URL',
+      connExpectedSelfId: 'Expected logged-in QQ id',
+      connTokenSource: 'Access token source',
+      connTokenEnv: 'environment variable {name}',
+      connTokenConfig: 'literal value in config',
+      connTokenNone: 'not set (token checking off)',
+      napcatGuideTitle: 'NapCat setup guide',
+      napcatGuideBody: 'NapCat → Network → add a "WebSocket Client": URL is the ws:// address built from the listen host + port + path above; message format array; reconnect interval 5 s; keep the token identical on both sides when one is configured. Once saved and enabled, the badge at the top of this page turns connected.',
+      // Field labels
+      field_digestIntervalMs: 'Group digest interval (ms)',
+      field_digestAfterSendIntervalMs: 'Post-send digest interval (ms)',
+      field_digestMaxBytes: 'Max bytes per digest',
+      field_pokeDebounceMs: 'Poke coalescing window (ms)',
+      field_maxMessageChars: 'Max characters per QQ message',
+      field_reactionSyncEnabled: 'Sync reactions',
+      field_autoAcceptGroupInvites: 'Auto-accept owner-forwarded group invites',
+      field_remindMissingSend: 'Missing-send reminder',
+      field_fileSendMaxBytes: 'Max send-file size (bytes)',
+      field_fileSendTimeoutMs: 'File upload timeout (ms)',
+      field_styleGateEnabled: 'Enable the style gate',
+      field_styleMaxChars: 'Max characters per text',
+      field_styleMaxConsecutiveText: 'Max consecutive texts',
+      field_memoryMaxBytes: 'MEMORY.md size limit (bytes)',
+      field_personaPromptMaxBytes: 'Injected persona limit (bytes)',
+      field_personaMaxBytes: 'Persona edit size limit (bytes)',
+      field_memoryPromptMaxBytes: 'Injected memory limit (bytes)',
+      field_allowUsers: 'User allowlist',
+      field_allowGroups: 'Group allowlist',
+      field_denyUsers: 'User denylist',
+      field_denyGroups: 'Group denylist',
+      field_autoMemoryRecallEnabled: 'Automatic memory recall',
+      field_autoMemoryRecallSlangEnabled: 'Slang joins automatic recall',
+      field_autoHistoryRecallEnabled: 'Automatic history recall',
+      field_autoMemeRecallEnabled: 'Automatic meme recall',
+      field_memeGalleryEnabled: 'Meme gallery',
+      field_historySemanticEnabled: 'History semantic index',
+      field_sessionCompletionSummaryChars: 'Completion notice preview chars',
+      field_autoMemoryRecallTopK: 'Memory recall hits',
+      field_autoMemoryRecallMinSimilarity: 'Memory semantic floor',
+      field_autoMemoryRecallMinScore: 'Memory hybrid-score floor',
+      field_autoMemoryRecallMaxChars: 'Memory recall char budget',
+      field_autoMemoryRecallTimeoutMs: 'Memory recall wait (ms)',
+      field_autoMemoryRecallSlangTopK: 'Reserved slang slots',
+      field_autoMemoryRecallSlangMinSimilarity: 'Slang semantic floor',
+      field_autoMemoryRecallSlangMinScore: 'Slang hybrid-score floor',
+      field_autoHistoryRecallTopK: 'History recall hits',
+      field_autoHistoryRecallMinSimilarity: 'History semantic floor',
+      field_autoHistoryRecallMinScore: 'History hybrid-score floor',
+      field_autoHistoryRecallMaxChars: 'History recall char budget',
+      field_autoMemeRecallTopK: 'Meme recall images',
+      field_autoMemeRecallMaxChars: 'Meme recall char budget',
+      field_autoMemeRecallTimeoutMs: 'Meme recall wait (ms)',
+      field_autoMemeRecallImageMinScore: 'Image-to-image score floor',
+      field_autoMemeRecallTextMinScore: 'Text-to-image score floor',
+      field_mediaDownload: 'Download QQ attachments',
+      field_mediaDownloadAmbient: 'Pre-download un-addressed attachments',
+      field_mediaMaxBytes: 'Max attachment size (bytes)',
+      field_mediaTimeoutMs: 'Attachment download timeout (ms)',
+      field_stickerDir: 'Sticker cache directory',
+      field_stickerMaxBytes: 'Max sticker size (bytes)',
+      field_stickerMaxCount: 'Sticker cache count limit',
+      field_memeGalleryCaptureAmbient: 'Capture un-addressed images into the gallery',
+      field_localDocsDir: 'Local reference directory',
+      field_localDocsFiles: 'Extra reference files',
+      field_slangFile: 'Group-slang table file',
+      field_memoryEmbeddingModelDir: 'Memory embedding model dir',
+      field_stickerEmbeddingModelDir: 'Sticker VL model dir',
+      field_stickerEmbeddingPython: 'VL worker Python path',
+      field_stickerEmbeddingIndexFile: 'Sticker vector index file',
+      field_memeGalleryDir: 'Meme gallery dir (read-only)',
+      // Field hints
+      hint_digestIntervalMs: 'Buffered non-@ group messages are delivered as one digest at this interval. Default 300000 (5 min).',
+      hint_digestAfterSendIntervalMs: 'After a successful QQ send the next digest comes forward to this interval; only shorter than the regular interval has an effect. Default 30000.',
+      hint_digestMaxBytes: 'UTF-8 byte cap of one digest envelope; the rest waits for the next tick. Default 60000.',
+      hint_pokeDebounceMs: 'Repeated pokes from one sender in one chat coalesce inside this window; 0 disables only the in-memory debounce. Default 3000.',
+      hint_maxMessageChars: 'Maximum code points per outgoing QQ message part; longer text is split. Default 1800.',
+      hint_reactionSyncEnabled: 'Each addressed wake also refreshes reactions on recent messages (bounded get_msg calls, never a periodic scan).',
+      hint_autoAcceptGroupInvites: 'Owner-forwarded qun.invite cards (private or owner-only @) are accepted automatically; manual accept_group_invite stays available when off.',
+      hint_remindMissingSend: 'Queue one reminder when a turn ends without a confirmed QQ send; the reminder turn never re-triggers, other sessions unaffected.',
+      hint_fileSendMaxBytes: 'Local file size cap accepted by qq_chat send_file. Default 104857600 (100 MiB).',
+      hint_fileSendTimeoutMs: 'Timeout for send_file upload RPCs; uploads run much longer than text. Default 120000.',
+      hint_styleGateEnabled: 'Off by default; enabling restores the optional length/consecutive hard gate.',
+      hint_styleMaxChars: 'Counted limit after exempting URLs and file paths, 20–200. Default 40.',
+      hint_styleMaxConsecutiveText: 'Consecutive text sends per chat, 1–10; pure stickers and files do not count. Default 3.',
+      hint_memoryMaxBytes: 'MEMORY.md byte cap accepted by memory tools and workspace edits; does not control prompt injection. Default 262144.',
+      hint_personaPromptMaxBytes: 'Byte cap of the persona prefix rendered into the system prompt. Default 8192.',
+      hint_personaMaxBytes: 'Byte cap accepted by qq_persona edits and the mirror file. Default 65536.',
+      hint_memoryPromptMaxBytes: 'Byte cap of MEMORY.md included in the system prompt. Default 8192.',
+      hint_allowUsers: 'When non-empty, only these QQ user ids reach the supervisor.',
+      hint_allowGroups: 'When non-empty, only these groups reach the supervisor.',
+      hint_denyUsers: 'These QQ user ids are always ignored; wins over the allowlist.',
+      hint_denyGroups: 'These groups are always ignored; wins over the allowlist.',
+      hint_autoMemoryRecallEnabled: 'Each normal QQ wake recalls high-confidence local memory snippets; no hits means nothing injected, fully local.',
+      hint_autoMemoryRecallSlangEnabled: 'Let the group-slang source join automatic recall; MEMORY.md recall is unaffected when off.',
+      hint_autoHistoryRecallEnabled: 'Recall high-confidence old archive messages on each normal wake; independent of memory recall.',
+      hint_autoMemeRecallEnabled: 'On addressed wakes recall seen memes by image/text similarity; reference-only, never auto-sent.',
+      hint_memeGalleryEnabled: 'Capture QQ images into the independent meme gallery and enable image/text recall plus the qq_meme tool.',
+      hint_historySemanticEnabled: 'Build a local semantic index over the full chat archive; background backfill, the source archive is untouched.',
+      hint_sessionCompletionSummaryChars: 'Max code points of the latest-reply preview in a session-completion notice. Default 600.',
+      hint_autoMemoryRecallTopK: 'Maximum memory hits injected per wake (1–5). Default 3.',
+      hint_autoMemoryRecallMinSimilarity: 'Semantic cosine floor for memory recall; must pass together with the hybrid score. Default 0.55.',
+      hint_autoMemoryRecallMinScore: 'Hybrid-score floor (0.85*semantic + 0.15*keyword). Default 0.5.',
+      hint_autoMemoryRecallMaxChars: 'Character budget of the whole recall block; hits that do not fit are omitted whole. Default 1600.',
+      hint_autoMemoryRecallTimeoutMs: 'Longest a wake waits for recall; timeouts fail open and never block the reply. Default 3000.',
+      hint_autoMemoryRecallSlangTopK: 'Preferred slots reserved for qualified slang hits (1–2); the total is unchanged. Default 1.',
+      hint_autoMemoryRecallSlangMinSimilarity: 'Slang-only semantic floor. Default 0.45.',
+      hint_autoMemoryRecallSlangMinScore: 'Slang-only hybrid-score floor (exact terms earn full lexical). Default 0.5.',
+      hint_autoHistoryRecallTopK: 'Maximum archive hits injected per wake (1–5). Default 2.',
+      hint_autoHistoryRecallMinSimilarity: 'Semantic cosine floor for history recall. Default 0.58.',
+      hint_autoHistoryRecallMinScore: 'Hybrid-score floor for history recall. Default 0.55.',
+      hint_autoHistoryRecallMaxChars: 'Character budget of the history recall block; long hits are clipped. Default 1600.',
+      hint_autoMemeRecallTopK: 'Maximum distinct meme images injected (1–5). Default 2.',
+      hint_autoMemeRecallMaxChars: 'Character budget of the meme recall block. Default 1600.',
+      hint_autoMemeRecallTimeoutMs: 'Wait budget including shared-worker prewarm. Default 15000.',
+      hint_autoMemeRecallImageMinScore: 'Minimum image-to-image score for a received image. Default 0.78.',
+      hint_autoMemeRecallTextMinScore: 'Minimum text-to-image score from message text. Default 0.50.',
+      hint_mediaDownload: 'Images/files in addressed messages download automatically.',
+      hint_mediaDownloadAmbient: 'Also pre-download attachments in un-addressed group messages; off keeps them pending for qq_media.',
+      hint_mediaMaxBytes: 'Byte cap for one downloaded attachment. Default 52428800 (50 MiB).',
+      hint_mediaTimeoutMs: 'Timeout for one attachment download. Default 30000.',
+      hint_stickerDir: 'Relative to the supervisor workspace, or absolute; changing it moves the old cache. Default .qq-stickers.',
+      hint_stickerMaxBytes: 'Byte cap for one cached or sent sticker. Default 8388608 (8 MiB).',
+      hint_stickerMaxCount: 'Maximum stickers kept in the cache. Default 200.',
+      hint_memeGalleryCaptureAmbient: 'Also download/index images from un-addressed group messages; images only.',
+      hint_localDocsDir: 'Directory searched on demand by qq_local_docs (relative or absolute); never injected into prompts. Default 资料.',
+      hint_localDocsFiles: 'Extra individual files indexed alongside the directory. Default includes 群梗摘录.md.',
+      hint_slangFile: 'Group-slang Markdown table (词条/含义 columns); blank disables the slang source. Default 群梗摘录.md.',
+      hint_memoryEmbeddingModelDir: 'Quantized ONNX embedding model directory; must already exist complete, offline, nothing downloaded.',
+      hint_stickerEmbeddingModelDir: 'Complete local Qwen3-VL-Embedding-2B checkpoint; the worker is offline and never downloads.',
+      hint_stickerEmbeddingPython: 'Python/venv interpreter for the VL worker; sticker list/save/remove keep working when unavailable.',
+      hint_stickerEmbeddingIndexFile: 'JSON vector cache; missing vectors rebuild on the next search.',
+      hint_memeGalleryDir: 'Gallery root (images/ + gallery.json + vector index). Change in cordis.patch.yml; reload to apply.',
     }
 
     const styles = {
-      root: { display: 'flex', flexDirection: 'column', gap: '20px', maxWidth: '760px', boxSizing: 'border-box' },
+      root: { display: 'flex', flexDirection: 'column', gap: '16px', maxWidth: '760px', boxSizing: 'border-box' },
       header: { display: 'flex', flexDirection: 'column', gap: '6px' },
+      headingRow: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' },
       heading: { margin: 0, fontSize: '20px', lineHeight: '28px', fontWeight: 500, color: 'var(--dsw-alias-label-primary)' },
       description: { margin: 0, fontSize: '13px', lineHeight: '20px', color: 'var(--dsw-alias-label-secondary)' },
       card: {
-        display: 'flex', flexDirection: 'column', gap: '22px', padding: '20px', boxSizing: 'border-box',
+        display: 'flex', flexDirection: 'column', gap: '18px', padding: '20px', boxSizing: 'border-box',
         border: '0.5px solid var(--dsw-alias-border-l2)', borderRadius: 'var(--dsw-radius-xl, 12px)',
         background: 'var(--dsw-alias-bg-module-platform, transparent)',
       },
@@ -277,14 +873,137 @@ window.__ModuleLoader__.load({
       actions: { display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap', paddingTop: '18px', borderTop: '0.5px solid var(--dsw-alias-border-l2)' },
       save: {
         height: '32px', padding: '0 16px', borderRadius: 'var(--dsw-radius-md, 8px)', border: 'none',
-        background: 'var(--dsw-alias-state-business-primary)', color: '#fff', fontSize: '14px', cursor: 'pointer',
+        background: 'var(--dsw-alias-state-business-primary)', color: 'var(--dsw-alias-label-primary-foreground, #fff)',
+        fontSize: '14px', cursor: 'pointer', fontFamily: 'inherit',
       },
       disabled: { opacity: 0.45, cursor: 'default' },
       saved: { fontSize: '12px', lineHeight: '18px', color: 'var(--dsw-alias-state-success-primary)' },
       error: { fontSize: '12px', lineHeight: '18px', color: 'var(--dsw-alias-state-error-primary)' },
       warning: { margin: 0, fontSize: '12px', lineHeight: '18px', color: 'var(--dsw-alias-state-warn-primary)' },
       note: { margin: 0, fontSize: '12px', lineHeight: '18px', color: 'var(--dsw-alias-label-tertiary)' },
+      // Copied DeveloperToolsRow layout: title + description left, switch right.
+      switchRow: {
+        display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '24px',
+        padding: '12px 0', borderBottom: '0.5px solid var(--dsw-alias-border-l2)',
+      },
+      switchRowText: { display: 'flex', flexDirection: 'column', gap: '4px', minWidth: 0 },
+      switchRowTitle: { fontSize: '14px', lineHeight: '20px', color: 'var(--dsw-alias-label-primary)' },
+      switchRowDesc: { fontSize: '12px', lineHeight: '18px', color: 'var(--dsw-alias-label-secondary)' },
+      // Number/text field grid inside groups.
+      fieldGrid: { display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))', gap: '14px 16px' },
+      compactInput: {
+        boxSizing: 'border-box', width: '100%', height: '34px', padding: '0 12px',
+        border: '0.5px solid var(--dsw-alias-border-l3)', borderRadius: 'var(--dsw-radius-md, 8px)',
+        background: 'var(--dsw-alias-bg-layer-2, transparent)', font: 'inherit', fontSize: '13px', lineHeight: 1.5,
+        color: 'var(--dsw-alias-label-primary)', fontFamily: 'inherit',
+      },
+      // Status cards & badges
+      statGrid: { display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(200px, 1fr))', gap: '10px' },
+      statCard: {
+        display: 'flex', flexDirection: 'column', gap: '4px', padding: '12px',
+        border: '0.5px solid var(--dsw-alias-border-l2)', borderRadius: 'var(--dsw-radius-md, 8px)',
+        background: 'var(--dsw-alias-bg-layer-1, transparent)', minWidth: 0,
+      },
+      statLabel: { fontSize: '12px', lineHeight: '18px', color: 'var(--dsw-alias-label-tertiary)' },
+      statValue: {
+        fontSize: '13px', lineHeight: '20px', color: 'var(--dsw-alias-label-primary)',
+        overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+      },
+      badge: {
+        display: 'inline-flex', alignItems: 'center', gap: '6px', height: '24px', padding: '0 10px',
+        borderRadius: '999px', fontSize: '12px', lineHeight: '18px',
+        background: 'var(--dsw-alias-bg-layer-2, transparent)', color: 'var(--dsw-alias-label-secondary)',
+      },
+      badgeDot: { width: '8px', height: '8px', borderRadius: '50%', flex: '0 0 auto' },
+      lockedTag: {
+        display: 'inline-flex', alignItems: 'center', height: '20px', padding: '0 8px',
+        borderRadius: '999px', fontSize: '11px', lineHeight: '16px',
+        background: 'var(--dsw-alias-bg-layer-2, transparent)', color: 'var(--dsw-alias-label-tertiary)',
+        whiteSpace: 'nowrap',
+      },
+      readOnlyValue: {
+        boxSizing: 'border-box', minHeight: '34px', display: 'flex', alignItems: 'center', padding: '6px 12px',
+        border: '0.5px dashed var(--dsw-alias-border-l2)', borderRadius: 'var(--dsw-radius-md, 8px)',
+        fontSize: '13px', lineHeight: '20px', color: 'var(--dsw-alias-label-secondary)',
+        fontFamily: 'var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace)',
+        wordBreak: 'break-all', whiteSpace: 'pre-wrap',
+      },
+      // Guide checklist
+      guideCard: {
+        display: 'flex', flexDirection: 'column', gap: '10px', padding: '16px',
+        border: '0.5px solid var(--dsw-alias-border-l2)', borderRadius: 'var(--dsw-radius-lg, 10px)',
+        background: 'var(--dsw-alias-bg-layer-1, transparent)',
+      },
+      guideHead: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' },
+      guideStep: { display: 'flex', alignItems: 'flex-start', gap: '10px' },
+      guideMark: {
+        boxSizing: 'border-box', flex: '0 0 auto', display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+        width: '20px', height: '20px', marginTop: '1px', borderRadius: '50%', fontSize: '12px', lineHeight: '20px',
+      },
+      guideStepBody: { display: 'flex', flexDirection: 'column', gap: '2px', minWidth: 0, flex: '1 1 auto' },
+      guideStepTitle: { fontSize: '13px', lineHeight: '20px', fontWeight: 600, color: 'var(--dsw-alias-label-primary)' },
+      guideStepText: { margin: 0, fontSize: '12px', lineHeight: '18px', color: 'var(--dsw-alias-label-secondary)' },
+      // List editor rows (simplified ModelListEditor)
+      listRows: { display: 'flex', flexDirection: 'column', gap: '8px' },
+      listRow: { display: 'flex', alignItems: 'center', gap: '6px' },
+      iconButton: {
+        boxSizing: 'border-box', display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+        width: '28px', height: '28px', border: 'none', borderRadius: 'var(--dsw-radius-sm, 6px)',
+        background: 'transparent', color: 'var(--dsw-alias-label-tertiary)', cursor: 'pointer', flex: '0 0 auto',
+        fontSize: '14px', lineHeight: '20px', fontFamily: 'inherit',
+      },
+      addButton: {
+        boxSizing: 'border-box', alignSelf: 'flex-start', display: 'inline-flex', alignItems: 'center', gap: '6px',
+        height: '32px', padding: '0 10px', border: '0.5px solid var(--dsw-alias-border-l3)',
+        borderRadius: 'var(--dsw-radius-md, 8px)', background: 'transparent', color: 'var(--dsw-alias-label-primary)',
+        font: 'inherit', fontSize: '12px', lineHeight: '18px', cursor: 'pointer', marginTop: '4px', fontFamily: 'inherit',
+      },
+      // Connection read-only rows
+      connGrid: { display: 'grid', gridTemplateColumns: 'minmax(120px, auto) minmax(0, 1fr)', gap: '8px 16px', alignItems: 'baseline' },
+      connLabel: { fontSize: '13px', lineHeight: '20px', color: 'var(--dsw-alias-label-secondary)' },
+      connValue: {
+        fontSize: '13px', lineHeight: '20px', color: 'var(--dsw-alias-label-primary)',
+        fontFamily: 'var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace)', wordBreak: 'break-all',
+      },
     }
+
+    /**
+     * Component-scoped CSS for states inline styles cannot express: the
+     * aria-checked-driven Switch colors, focus rings, hover, the sliding tab
+     * indicator, and the fold chevron. Copied from the host modules with the
+     * qq-supervisor- prefix; theme tokens only.
+     */
+    const STYLE_CSS = [
+      '.qq-supervisor-tabs { --qq-supervisor-tabs-inset: 2px; position: relative; display: grid; padding: var(--qq-supervisor-tabs-inset); border-radius: calc(var(--dsw-radius-md, 8px) + var(--qq-supervisor-tabs-inset)); background: var(--dsw-alias-bg-module-platform, var(--dsw-alias-bg-layer-2)); }',
+      '.qq-supervisor-tab-indicator { position: absolute; inset: var(--qq-supervisor-tabs-inset) auto var(--qq-supervisor-tabs-inset) var(--qq-supervisor-tabs-inset); box-sizing: border-box; border: 0.5px solid var(--dsw-alias-border-l3); border-radius: var(--dsw-radius-md, 8px); background: var(--dsw-alias-bg-layer-3, var(--dsw-alias-bg-layer-2)); transition: transform 180ms ease; pointer-events: none; }',
+      '.qq-supervisor-tab { position: relative; display: inline-flex; align-items: center; justify-content: center; height: 30px; padding: 0 8px; border: none; border-radius: var(--dsw-radius-md, 8px); font-family: inherit; font-size: 13px; line-height: 20px; background: transparent; color: var(--dsw-alias-label-secondary); cursor: pointer; transition: color 180ms ease; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }',
+      ".qq-supervisor-tab[aria-selected='true'] { color: var(--dsw-alias-label-primary); font-weight: 500; }",
+      '@media (hover: hover) { .qq-supervisor-tab:hover { color: var(--dsw-alias-label-primary); } }',
+      '.qq-supervisor-tab:focus-visible { outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: -2px; }',
+      '.qq-supervisor-switch { box-sizing: border-box; position: relative; flex: 0 0 auto; width: 36px; height: 20px; padding: 2px; border: 0; border-radius: 999px; background: var(--dsw-alias-border-l3); cursor: pointer; }',
+      ".qq-supervisor-switch[aria-checked='true'] { background: var(--dsw-alias-brand-primary); }",
+      '.qq-supervisor-switch:disabled { cursor: default; opacity: 0.5; }',
+      '.qq-supervisor-switch:focus-visible { outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; }',
+      '.qq-supervisor-switch-thumb { display: block; width: 16px; height: 16px; border-radius: 50%; background: var(--dsw-alias-label-primary-foreground, var(--dsw-alias-bg-base)); transition: transform 120ms ease; }',
+      ".qq-supervisor-switch[aria-checked='false'] .qq-supervisor-switch-thumb { background: var(--dsw-alias-switch-thumb, var(--dsw-alias-label-secondary)); }",
+      ".qq-supervisor-switch[aria-checked='true'] .qq-supervisor-switch-thumb { transform: translateX(16px); }",
+      '.qq-supervisor-fold { display: flex; flex-direction: column; gap: 12px; padding-top: 12px; border-top: 0.5px solid var(--dsw-alias-border-l2); }',
+      '.qq-supervisor-fold-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-height: 28px; }',
+      '.qq-supervisor-fold-toggle { display: inline-flex; align-items: center; gap: 4px; margin-left: -4px; padding: 2px 4px; border: none; border-radius: var(--dsw-radius-sm, 6px); background: transparent; cursor: pointer; font-family: inherit; font-size: 13px; line-height: 20px; font-weight: 500; color: var(--dsw-alias-label-primary); }',
+      '@media (hover: hover) { .qq-supervisor-fold-toggle:hover { background: var(--dsw-alias-interactive-bg-hover, var(--dsw-alias-bg-layer-2)); } }',
+      '.qq-supervisor-fold-toggle:focus-visible { outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; }',
+      '.qq-supervisor-fold-chevron { display: inline-block; width: 6px; height: 6px; border-right: 1.5px solid currentcolor; border-bottom: 1.5px solid currentcolor; transform: rotate(-45deg); transition: transform 120ms ease; }',
+      ".qq-supervisor-fold-toggle[aria-expanded='true'] .qq-supervisor-fold-chevron { transform: rotate(45deg); }",
+      '.qq-supervisor-fold-body { display: flex; flex-direction: column; gap: 12px; }',
+      '.qq-supervisor-fold-body[hidden] { display: none; }',
+      '.qq-supervisor-input:focus-visible { outline: none; border-color: var(--dsw-alias-state-business-primary); }',
+      ".qq-supervisor-input[aria-invalid='true'] { border-color: var(--dsw-alias-state-error-primary); }",
+      '.qq-supervisor-input:disabled { color: var(--dsw-alias-label-tertiary); cursor: default; }',
+      '.qq-supervisor-button:focus-visible, .qq-supervisor-icon-button:focus-visible, .qq-supervisor-inline-action:focus-visible { outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary)); outline-offset: 2px; }',
+      '@media (hover: hover) { .qq-supervisor-icon-button:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover, var(--dsw-alias-bg-layer-2)); color: var(--dsw-alias-label-primary); } .qq-supervisor-icon-button-danger:hover:not(:disabled) { color: var(--dsw-alias-state-error-primary); } .qq-supervisor-add-button:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover, var(--dsw-alias-bg-layer-2)); } }',
+      '@media (prefers-reduced-motion: reduce) { .qq-supervisor-tab-indicator, .qq-supervisor-tab, .qq-supervisor-switch-thumb, .qq-supervisor-fold-chevron { transition: none; } }',
+      '@media (max-width: 640px) { .qq-supervisor-tabs { grid-template-columns: repeat(3, minmax(0, 1fr)) !important; } .qq-supervisor-tab-indicator { display: none; } }',
+    ].join('\n')
 
     function h(type, props, ...children) {
       return React.createElement(type, props, ...children)
@@ -295,6 +1014,444 @@ window.__ModuleLoader__.load({
       const getSnapshot = React.useCallback(() => form.getSnapshot(), [form])
       return React.useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
     }
+
+    // ---------------------------------------------------------------------
+    // Pure helpers (exported for unit tests; no React, no DOM).
+    // ---------------------------------------------------------------------
+
+    /**
+     * Resolve the editable-field set. A well-formed liveFields array from the
+     * Host is authoritative; anything else falls back to the legacy list.
+     * @param {unknown} payload - parsed setup-status response (may be null).
+     * @returns {{ fields: Set<string>, legacy: boolean }}
+     */
+    function resolveLiveFields(payload) {
+      const list = payload !== null && typeof payload === 'object' && Array.isArray(payload.liveFields)
+        ? payload.liveFields.filter(name => typeof name === 'string' && name.length > 0)
+        : null
+      if (list === null) return { fields: new Set(LEGACY_LIVE_FIELDS), legacy: true }
+      return { fields: new Set(list), legacy: false }
+    }
+
+    /**
+     * Read the volatile field names out of a serialized schemastery envelope
+     * (the `schema` member of a settings.describe namespace view). The wire
+     * form is `{ uid, refs }` where each ref carries `meta.volatile` and an
+     * optional `dict`; plain nested envelopes are accepted too. Returns null
+     * when the envelope is missing or unreadable so the caller can fall back.
+     * @param {unknown} envelope
+     * @returns {string[]|null}
+     */
+    function volatileFieldsFromSchema(envelope) {
+      if (envelope === null || typeof envelope !== 'object') return null
+      const refs = envelope.refs !== null && typeof envelope.refs === 'object' ? envelope.refs : null
+      const root = refs !== null && envelope.uid !== undefined ? refs[envelope.uid] : envelope
+      if (root === null || typeof root !== 'object') return null
+      const dict = root.dict !== null && typeof root.dict === 'object' ? root.dict : null
+      if (dict === null) return null
+      const names = []
+      for (const key of Object.keys(dict)) {
+        let node = dict[key]
+        if (refs !== null && (typeof node === 'number' || typeof node === 'string')) node = refs[node]
+        if (node !== null && typeof node === 'object' && node.meta !== null && typeof node.meta === 'object'
+          && node.meta.volatile === true) names.push(key)
+      }
+      return names
+    }
+
+    /**
+     * A field is editable iff the Host lists it live AND the document accepts
+     * writes AND it is not a baked connection/lifecycle field. Everything else
+     * renders read-only with the current value.
+     * @param {string} field
+     * @param {Set<string>} liveFields
+     * @param {boolean} writable - snapshot.writable
+     */
+    function isFieldEditable(field, liveFields, writable) {
+      if (BAKED_FIELDS.includes(field)) return false
+      // Duck-type the set: callers may pass a Set from another realm (tests).
+      return writable === true && liveFields !== null && typeof liveFields === 'object'
+        && typeof liveFields.has === 'function' && liveFields.has(field)
+    }
+
+    /**
+     * Parse a numeric draft the way the host settings-form does: empty clears
+     * (re-inherit the default), a finite number sets, anything else blocks the
+     * save without rewriting the input. Bounds mirror the Config schema.
+     * @param {string} text - raw draft text.
+     * @param {{ min?: number, max?: number, integer?: boolean }} spec
+     * @returns {{ kind: 'clear' } | { kind: 'set', value: number } | { kind: 'invalid', reason: string }}
+     */
+    function parseNumericDraft(text, spec) {
+      const trimmed = String(text ?? '').trim()
+      if (trimmed === '') return { kind: 'clear' }
+      const parsed = Number(trimmed)
+      if (!Number.isFinite(parsed)) return { kind: 'invalid', reason: 'invalidNumber' }
+      if (spec.integer === true && !Number.isInteger(parsed)) return { kind: 'invalid', reason: 'invalidInteger' }
+      if (typeof spec.min === 'number' && parsed < spec.min) return { kind: 'invalid', reason: 'invalidRange' }
+      if (typeof spec.max === 'number' && parsed > spec.max) return { kind: 'invalid', reason: 'invalidRange' }
+      return { kind: 'set', value: parsed }
+    }
+
+    /** Format a stored value as draft text (numbers/strings verbatim). */
+    function formatFieldValue(value) {
+      if (typeof value === 'number' && Number.isFinite(value)) return String(value)
+      if (typeof value === 'string') return value
+      return ''
+    }
+
+    /** Normalize a stored list value into an array of draft strings. */
+    function listDraftOf(value) {
+      return Array.isArray(value) ? value.map(item => String(item ?? '')) : []
+    }
+
+    /**
+     * The saved on/off state of a boolean field, mirroring resolveConfig's
+     * live getters: default-true switches are off only on an explicit false;
+     * styleGateEnabled (default false) is on only on an explicit true.
+     */
+    function savedBoolean(name, raw) {
+      const spec = FIELDS[name]
+      if (name === 'styleGateEnabled') return raw === true
+      if (spec !== undefined && spec.def === true) return raw !== false
+      return raw === true
+    }
+
+    /** Trimmed, non-empty entries of a list draft — what a save writes. */
+    function cleanListDraft(rows) {
+      return rows.map(row => String(row ?? '').trim()).filter(row => row.length > 0)
+    }
+
+    /** Whether two list drafts write the same value. */
+    function sameList(a, b) {
+      const left = cleanListDraft(a)
+      const right = cleanListDraft(b)
+      return left.length === right.length && left.every((item, index) => item === right[index])
+    }
+
+    /** Replace {min}/{max}/{n}/{name} placeholders in a localized string. */
+    function fillParams(text, params) {
+      let out = String(text)
+      for (const key of Object.keys(params)) out = out.split(`{${key}}`).join(String(params[key]))
+      return out
+    }
+
+    /**
+     * Plan one tab's write ops from its drafts against a snapshot value.
+     * Only gated-live fields ever produce ops; invalid drafts block the whole
+     * save and keep their text. Pure: no React, no form — unit-testable.
+     * @param {string[]} fieldNames - the tab's save group.
+     * @param {Record<string, unknown>} tabDrafts - staged drafts for this tab.
+     * @param {Record<string, unknown>} baseValue - snapshot.value to diff against.
+     * @param {Set<string>} liveFields
+     * @param {boolean} canWrite
+     * @returns {{ ops: Array<{op: string, path: string[], value?: unknown}>, invalid: boolean }}
+     */
+    function planTabOps(fieldNames, tabDrafts, baseValue, liveFields, canWrite) {
+      const ops = []
+      let invalid = false
+      const push = (name, opValue) => ops.push({ op: 'set', path: [name], value: opValue })
+      for (const name of fieldNames) {
+        if (!isFieldEditable(name, liveFields, canWrite)) continue
+        const draft = tabDrafts[name]
+        if (draft === undefined) continue
+        if (name === 'personaPreset') {
+          if (draft !== baseValue.personaPreset && PRESET_OPTIONS.some(option => option.id === draft)) push(name, draft)
+          continue
+        }
+        if (PRESET_OPTIONS.some(option => option.field === name) || name === 'operatingPrompt' || name === 'memoryPrompt') {
+          const saved = typeof baseValue[name] === 'string' ? baseValue[name] : ''
+          if (typeof draft !== 'string' || draft === saved) continue
+          if (name === 'operatingPrompt' && draft.trim().length === 0) { invalid = true; continue }
+          if (PRESET_OPTIONS.some(option => option.field === name && option.id !== 'custom') && draft.trim().length === 0) { invalid = true; continue }
+          const activePreset = typeof tabDrafts.personaPreset === 'string' ? tabDrafts.personaPreset : baseValue.personaPreset
+          if (name === 'personaPrompt' && activePreset === 'custom' && draft.trim().length === 0) { invalid = true; continue }
+          push(name, draft)
+          continue
+        }
+        const spec = FIELDS[name]
+        if (spec === undefined) continue
+        if (spec.type === 'boolean') {
+          const saved = savedBoolean(name, baseValue[name])
+          if ((draft === true) !== saved) push(name, draft === true)
+          continue
+        }
+        if (spec.type === 'list') {
+          const savedRows = listDraftOf(baseValue[name])
+          if (!Array.isArray(draft) || sameList(draft, savedRows)) continue
+          push(name, cleanListDraft(draft))
+          continue
+        }
+        if (spec.type === 'number') {
+          if (typeof draft !== 'string') continue
+          const parsed = parseNumericDraft(draft, spec)
+          if (parsed.kind === 'invalid') { invalid = true; continue }
+          const saved = typeof baseValue[name] === 'number' ? baseValue[name] : spec.def
+          if (parsed.kind === 'clear') {
+            if (typeof baseValue[name] === 'number') ops.push({ op: 'unset', path: [name] })
+            continue
+          }
+          if (parsed.value !== saved) push(name, parsed.value)
+          continue
+        }
+        // text
+        if (typeof draft !== 'string') continue
+        const saved = typeof baseValue[name] === 'string' && baseValue[name].length > 0 ? baseValue[name] : String(spec.def)
+        const trimmed = draft.trim()
+        if (spec.required === true && trimmed.length === 0) { invalid = true; continue }
+        if (trimmed === saved) continue
+        if (trimmed.length === 0) ops.push({ op: 'unset', path: [name] })
+        else push(name, trimmed)
+      }
+      return { ops, invalid }
+    }
+
+    /**
+     * Derive the four setup-guide steps from a setup-status payload. Missing
+     * keys stay unknown (null) so an old/absent endpoint shows a static guide.
+     * @param {unknown} payload
+     * @returns {{ known: boolean, steps: { id: string, done: boolean|null, tab: string }[] }}
+     */
+    function deriveGuideSteps(payload) {
+      const record = payload !== null && typeof payload === 'object' ? payload : null
+      const onebot = record && record.onebot !== null && typeof record.onebot === 'object' ? record.onebot : null
+      const workspace = record && record.workspace !== null && typeof record.workspace === 'object' ? record.workspace : null
+      const persona = record && record.persona !== null && typeof record.persona === 'object' ? record.persona : null
+      const archive = record && record.archive !== null && typeof record.archive === 'object' ? record.archive : null
+      const connected = onebot && typeof onebot.connected === 'boolean' ? onebot.connected : null
+      const rootKnown = (workspace && typeof workspace.root === 'string')
+        || (record !== null && typeof record.workspaceRoot === 'string')
+      const rootValue = workspace && typeof workspace.root === 'string'
+        ? workspace.root
+        : record && typeof record.workspaceRoot === 'string' ? record.workspaceRoot : ''
+      const presetValue = persona && typeof persona.preset === 'string' && persona.preset.length > 0
+        ? persona.preset
+        : record && typeof record.personaPreset === 'string' && record.personaPreset.length > 0 ? record.personaPreset : null
+      const messages = archive && typeof archive.messages === 'number' ? archive.messages : null
+      return {
+        known: record !== null,
+        steps: [
+          { id: 'guideStep1', done: connected, tab: 'connection' },
+          { id: 'guideStep2', done: rootKnown ? rootValue.length > 0 : null, tab: 'workspace' },
+          { id: 'guideStep3', done: presetValue === null ? null : true, tab: 'persona' },
+          // A recorded message proves the round trip; without archive data the
+          // step stays unknown rather than guessing from the connection alone.
+          { id: 'guideStep4', done: messages === null ? null : messages > 0, tab: 'behavior' },
+        ],
+      }
+    }
+
+    // ---------------------------------------------------------------------
+    // Copied host controls (qq-supervisor- prefixed, no host imports).
+    // ---------------------------------------------------------------------
+
+    /**
+     * SegmentedTabs (sm): equal-width controlled tabs with a sliding indicator.
+     * Left/Right wrap, Home/End jump; keyboard selection also moves focus and
+     * only the selected tab is a tab stop.
+     */
+    function SegmentedTabs(props) {
+      const items = props.items
+      const value = props.value
+      const onChange = props.onChange
+      const selectedIndex = Math.max(0, items.findIndex(item => item.value === value))
+      const onKeyDown = (event, index) => {
+        let next
+        switch (event.key) {
+          case 'ArrowLeft': next = (index + items.length - 1) % items.length; break
+          case 'ArrowRight': next = (index + 1) % items.length; break
+          case 'Home': next = 0; break
+          case 'End': next = items.length - 1; break
+          default: return
+        }
+        event.preventDefault()
+        event.stopPropagation()
+        const tablist = event.currentTarget.parentElement
+        const nextItem = items[next]
+        if (tablist === null || nextItem === undefined) return
+        const buttons = tablist.querySelectorAll('[role="tab"]')
+        const target = buttons.item ? buttons.item(next) : buttons[next]
+        if (target && typeof target.focus === 'function') target.focus()
+        onChange(nextItem.value)
+      }
+      return h('div', {
+        role: 'tablist',
+        'aria-label': props.label,
+        className: 'qq-supervisor-tabs',
+        style: { gridTemplateColumns: `repeat(${items.length}, minmax(0, 1fr))` },
+      },
+      h('span', {
+        key: 'indicator',
+        className: 'qq-supervisor-tab-indicator',
+        'aria-hidden': 'true',
+        style: {
+          width: `calc((100% - 2 * var(--qq-supervisor-tabs-inset)) / ${items.length})`,
+          transform: `translateX(${selectedIndex * 100}%)`,
+        },
+      }),
+      ...items.map((item, index) => h('button', {
+        key: item.value,
+        id: item.id,
+        type: 'button',
+        role: 'tab',
+        className: 'qq-supervisor-tab',
+        'aria-selected': value === item.value,
+        'aria-controls': item.panelId,
+        tabIndex: value === item.value ? 0 : -1,
+        onClick: () => onChange(item.value),
+        onKeyDown: (event) => onKeyDown(event, index),
+      }, item.label)))
+    }
+
+    /** Switch primitive: role=switch, aria-checked drives the visual state. */
+    function Switch(props) {
+      return h('button', {
+        type: 'button',
+        role: 'switch',
+        'aria-checked': props.checked === true,
+        'aria-label': props.label,
+        'aria-describedby': props.describedBy,
+        title: props.title,
+        disabled: props.disabled === true,
+        className: 'qq-supervisor-switch',
+        onClick: () => props.onChange(!(props.checked === true)),
+      }, h('span', { className: 'qq-supervisor-switch-thumb' }))
+    }
+
+    /** DeveloperToolsRow layout: title + description left, switch right. */
+    function SwitchRow(props) {
+      const hintId = `${props.id}-hint`
+      return h('div', { style: styles.switchRow },
+        h('div', { style: styles.switchRowText },
+          h('div', { style: styles.switchRowTitle }, props.label),
+          props.hint ? h('div', { id: hintId, style: styles.switchRowDesc }, props.hint) : null,
+          props.locked ? h('span', { style: Object.assign({}, styles.lockedTag, { alignSelf: 'flex-start' }) }, props.lockedLabel) : null),
+        h(Switch, {
+          checked: props.checked,
+          onChange: props.onChange,
+          label: props.label,
+          disabled: props.disabled,
+          describedBy: props.hint ? hintId : undefined,
+          title: props.locked ? props.lockedLabel : undefined,
+        }))
+    }
+
+    /**
+     * FoldSection: heading button with aria-expanded/aria-controls; the body
+     * stays mounted and only toggles `hidden`, so drafts survive folding.
+     */
+    function FoldSection(props) {
+      const bodyId = `${props.id}-body`
+      return h('section', { className: 'qq-supervisor-fold', 'aria-label': props.title },
+        h('div', { className: 'qq-supervisor-fold-head' },
+          h('button', {
+            type: 'button',
+            className: 'qq-supervisor-fold-toggle',
+            'aria-expanded': props.open === true,
+            'aria-controls': bodyId,
+            onClick: () => props.onToggle(!(props.open === true)),
+          }, props.title, h('span', { className: 'qq-supervisor-fold-chevron', 'aria-hidden': 'true' })),
+          props.meta ? h('span', { style: styles.note }, props.meta) : null),
+        props.notice ?? null,
+        h('div', { id: bodyId, className: 'qq-supervisor-fold-body', hidden: !(props.open === true) }, props.children))
+    }
+
+    /**
+     * SettingsValueField pattern: type=text + inputMode keypad hint, raw text
+     * draft, aria-invalid + aria-describedby error copy, placeholder=default.
+     * Nothing here writes; the tab's save turns drafts into ops.
+     */
+    function ValueField(props) {
+      const messageId = `${props.id}-message`
+      const invalid = typeof props.invalidReason === 'string' && props.invalidReason.length > 0
+      const message = invalid ? props.invalidReason : props.hint
+      return h('div', { style: styles.field },
+        h('div', { style: Object.assign({}, styles.row, { justifyContent: 'space-between' }) },
+          h('label', { htmlFor: props.id, style: styles.label }, props.label),
+          props.locked ? h('span', { style: styles.lockedTag, title: props.lockedHint }, props.lockedLabel) : null),
+        props.locked
+          ? h('div', { style: styles.readOnlyValue, 'aria-label': props.label }, props.displayValue)
+          : h('input', {
+            id: props.id,
+            className: 'qq-supervisor-input',
+            type: 'text',
+            inputMode: props.numeric === true ? (props.decimal === true ? 'decimal' : 'numeric') : undefined,
+            value: props.text,
+            placeholder: props.placeholder ?? '',
+            disabled: props.disabled === true,
+            'aria-invalid': invalid ? true : undefined,
+            'aria-describedby': message ? messageId : undefined,
+            onChange: (event) => props.onEdit(event.target.value),
+            style: styles.compactInput,
+            spellCheck: false,
+          }),
+        message ? h('p', { id: messageId, style: invalid ? styles.error : styles.hint }, message) : null,
+        props.locked && props.hint ? h('p', { style: styles.hint }, props.hint) : null,
+        props.onReset ? h('button', {
+          type: 'button',
+          className: 'qq-supervisor-inline-action',
+          onClick: props.onReset,
+          disabled: props.resetDisabled === true,
+          title: props.resetDisabled === true ? props.resetBlockedLabel : undefined,
+          style: Object.assign({}, styles.inlineAction, props.resetDisabled === true ? styles.disabled : null),
+        }, props.resetLabel) : null)
+    }
+
+    /**
+     * Simplified ModelListEditor rows: one input + delete button per row and
+     * an add button at the bottom. Used for QQ id lists and file lists.
+     */
+    function ListField(props) {
+      const rows = props.rows
+      const locked = props.locked === true
+      return h('div', { style: styles.field },
+        h('div', { style: Object.assign({}, styles.row, { justifyContent: 'space-between' }) },
+          h('span', { style: styles.label, id: `${props.id}-label` }, props.label),
+          locked ? h('span', { style: styles.lockedTag, title: props.lockedHint }, props.lockedLabel) : null),
+        rows.length === 0
+          ? h('p', { style: styles.note }, props.emptyLabel)
+          : h('div', { style: styles.listRows, role: 'group', 'aria-labelledby': `${props.id}-label` },
+            ...rows.map((row, index) => h('div', { key: index, style: styles.listRow },
+              h('input', {
+                className: 'qq-supervisor-input',
+                type: 'text',
+                inputMode: props.numeric === true ? 'numeric' : undefined,
+                value: row,
+                disabled: locked || props.disabled === true,
+                'aria-label': `${props.label} · ${fillParams(props.rowAria, { n: index + 1 })}`,
+                onChange: (event) => props.onEditRow(index, event.target.value),
+                style: Object.assign({}, styles.compactInput, { flex: '1 1 auto', maxWidth: '420px' }),
+                spellCheck: false,
+              }),
+              locked ? null : h('button', {
+                type: 'button',
+                className: 'qq-supervisor-icon-button qq-supervisor-icon-button-danger',
+                'aria-label': `${props.removeLabel} · ${fillParams(props.rowAria, { n: index + 1 })}`,
+                disabled: props.disabled === true,
+                onClick: () => props.onRemoveRow(index),
+                style: styles.iconButton,
+              }, '✕')))),
+        locked ? null : h('button', {
+          type: 'button',
+          className: 'qq-supervisor-add-button',
+          disabled: props.disabled === true,
+          onClick: props.onAddRow,
+          style: styles.addButton,
+        }, '+ ', props.addLabel),
+        props.hint ? h('p', { style: styles.hint }, props.hint) : null,
+        props.onReset ? h('button', {
+          type: 'button',
+          className: 'qq-supervisor-inline-action',
+          onClick: props.onReset,
+          disabled: props.resetDisabled === true,
+          title: props.resetDisabled === true ? props.resetBlockedLabel : undefined,
+          style: Object.assign({}, styles.inlineAction, props.resetDisabled === true ? styles.disabled : null),
+        }, props.resetLabel) : null)
+    }
+
+    // ---------------------------------------------------------------------
+    // WorkspaceEditor — preserved verbatim from the previous settings card.
+    // ---------------------------------------------------------------------
 
     function WorkspaceEditor(props) {
       const t = props.t
@@ -667,28 +1824,601 @@ window.__ModuleLoader__.load({
               conflict && !error ? h('p', { style: styles.warning }, t('workspaceConflict')) : null)))
     }
 
-    function PersonaSettingsCard(props) {
+    // ---------------------------------------------------------------------
+    // Setup-status hook: liveFields gating + overview/guide/connection data.
+    // ---------------------------------------------------------------------
+
+    /**
+     * Fetch GET /qq-supervisor/workspace/setup-status once per mount (and on
+     * demand). Defensive parsing: any missing key renders a placeholder; a
+     * 404/network failure falls back to the legacy live-field list.
+     */
+    function useSetupStatus() {
+      const [state, setState] = React.useState({ phase: 'loading', payload: null })
+      const load = React.useCallback(async () => {
+        setState(current => ({ phase: current.payload === null ? 'loading' : 'refreshing', payload: current.payload }))
+        try {
+          const response = await fetch('/qq-supervisor/workspace/setup-status', { method: 'GET', credentials: 'same-origin' })
+          let payload = null
+          try { payload = await response.json() } catch { /* status alone still tells us something */ }
+          if (!response.ok || payload === null || payload.ok !== true) {
+            setState({ phase: 'unavailable', payload: null })
+            return
+          }
+          setState({ phase: 'ready', payload })
+        } catch {
+          setState({ phase: 'unavailable', payload: null })
+        }
+      }, [])
+      React.useEffect(() => { void load() }, [load])
+      return { state, reload: load }
+    }
+
+    // ---------------------------------------------------------------------
+    // Generic per-tab field editors over the shared draft store.
+    // ---------------------------------------------------------------------
+
+    /**
+     * One scalar/list field bound to the tab draft store. Editable only when
+     * gating allows; locked fields show the current value read-only.
+     */
+    function BoundField(props) {
+      const { name, ctx } = props
+      const t = ctx.t
+      const spec = FIELDS[name]
+      if (spec === undefined) return null
+      const editable = isFieldEditable(name, ctx.liveFields, ctx.writable)
+      const label = t(`field_${name}`)
+      const hint = t(`hint_${name}`)
+      const id = `qq-supervisor-field-${name}`
+      const savedValue = ctx.value[name]
+      const canReset = editable && !ctx.busy && !ctx.dirty
+      const resetProps = editable
+        ? {
+          onReset: () => ctx.resetField(name),
+          resetDisabled: !canReset,
+          resetLabel: t('resetToDefault'),
+          resetBlockedLabel: t('resetBlocked'),
+        }
+        : {}
+      if (!editable) {
+        const display = spec.type === 'boolean'
+          ? t(savedBoolean(name, savedValue) ? 'valueYes' : 'valueNo')
+          : spec.type === 'list'
+            ? (listDraftOf(savedValue).length > 0 ? listDraftOf(savedValue).join(', ') : t('listEmpty'))
+            : (formatFieldValue(savedValue) || String(spec.def))
+        if (spec.type === 'boolean') {
+          return h(SwitchRow, {
+            id,
+            label,
+            hint,
+            checked: savedBoolean(name, savedValue),
+            onChange: () => {},
+            disabled: true,
+            locked: true,
+            lockedLabel: t('fieldLocked'),
+          })
+        }
+        return h(ValueField, {
+          id,
+          label,
+          hint,
+          locked: true,
+          lockedLabel: t('fieldLocked'),
+          lockedHint: t('fieldLockedHint'),
+          displayValue: display,
+          text: '',
+          onEdit: () => {},
+        })
+      }
+      if (spec.type === 'boolean') {
+        const checked = ctx.drafts[name] !== undefined ? ctx.drafts[name] === true : savedBoolean(name, savedValue)
+        return h(SwitchRow, {
+          id,
+          label,
+          hint,
+          checked,
+          onChange: (next) => ctx.edit(name, next),
+          disabled: ctx.busy,
+        })
+      }
+      if (spec.type === 'list') {
+        const rows = Array.isArray(ctx.drafts[name]) ? ctx.drafts[name] : listDraftOf(savedValue)
+        return h(ListField, {
+          id,
+          label,
+          hint,
+          rows,
+          numeric: name === 'allowUsers' || name === 'allowGroups' || name === 'denyUsers' || name === 'denyGroups',
+          disabled: ctx.busy,
+          emptyLabel: t('listEmpty'),
+          addLabel: t('listAdd'),
+          removeLabel: t('listRemove'),
+          rowAria: t('listRowAria'),
+          onEditRow: (index, text) => ctx.edit(name, rows.map((row, at) => at === index ? text : row)),
+          onRemoveRow: (index) => ctx.edit(name, rows.filter((row, at) => at !== index)),
+          onAddRow: () => ctx.edit(name, [...rows, '']),
+          ...resetProps,
+        })
+      }
+      const text = typeof ctx.drafts[name] === 'string' ? ctx.drafts[name] : formatFieldValue(savedValue)
+      let invalidReason = ''
+      if (spec.type === 'number' && typeof ctx.drafts[name] === 'string') {
+        const parsed = parseNumericDraft(text, spec)
+        if (parsed.kind === 'invalid') {
+          invalidReason = parsed.reason === 'invalidRange'
+            ? fillParams(t('invalidRange'), { min: spec.min, max: spec.max })
+            : t(parsed.reason)
+        }
+      }
+      if (spec.type === 'text' && spec.required === true && typeof ctx.drafts[name] === 'string' && text.trim().length === 0) {
+        invalidReason = t('stickerDirEmpty')
+      }
+      return h(ValueField, {
+        id,
+        label,
+        hint,
+        text,
+        numeric: spec.type === 'number',
+        decimal: spec.type === 'number' && spec.integer !== true,
+        placeholder: String(spec.def),
+        disabled: ctx.busy,
+        invalidReason,
+        onEdit: (next) => ctx.edit(name, next),
+        ...resetProps,
+      })
+    }
+
+    /** A grid of scalar fields (numbers/paths). */
+    function FieldGrid(props) {
+      return h('div', { style: styles.fieldGrid },
+        ...props.names.map(name => h(BoundField, { key: name, name, ctx: props.ctx })))
+    }
+
+    /** Vertical stack of switch rows. */
+    function SwitchGroup(props) {
+      return h('div', { style: { display: 'flex', flexDirection: 'column' } },
+        ...props.names.map(name => h(BoundField, { key: name, name, ctx: props.ctx })))
+    }
+
+    // ---------------------------------------------------------------------
+    // Tab bodies.
+    // ---------------------------------------------------------------------
+
+    function ConnectionBadge(props) {
+      const t = props.t
+      const connected = props.connected
+      const color = connected === true
+        ? 'var(--dsw-alias-state-success-primary)'
+        : connected === false
+          ? 'var(--dsw-alias-state-error-primary)'
+          : 'var(--dsw-alias-state-idle-primary, var(--dsw-alias-label-tertiary))'
+      const label = t(connected === true ? 'connConnected' : connected === false ? 'connDisconnected' : 'connUnknown')
+      return h('span', { style: styles.badge, role: 'status', 'aria-label': label },
+        h('span', { style: Object.assign({}, styles.badgeDot, { background: color }), 'aria-hidden': 'true' }),
+        label)
+    }
+
+    function StatCard(props) {
+      return h('div', { style: styles.statCard },
+        h('span', { style: styles.statLabel }, props.label),
+        h('span', { style: styles.statValue, title: typeof props.value === 'string' ? props.value : undefined }, props.value))
+    }
+
+    function OverviewTab(props) {
+      const { ctx, setup, reloadSetup, onNavigate } = props
+      const t = ctx.t
+      const [dismissed, setDismissed] = React.useState(() => {
+        try {
+          return typeof localStorage !== 'undefined' && localStorage.getItem(GUIDE_DISMISS_KEY) === '1'
+        } catch { return false }
+      })
+      const payload = setup.phase === 'ready' || setup.phase === 'refreshing' ? setup.payload : null
+      const onebot = payload && typeof payload.onebot === 'object' && payload.onebot !== null ? payload.onebot : null
+      const worker = payload && typeof payload.worker === 'object' && payload.worker !== null ? payload.worker : null
+      const archive = payload && typeof payload.archive === 'object' && payload.archive !== null ? payload.archive : null
+      const workspace = payload && typeof payload.workspace === 'object' && payload.workspace !== null ? payload.workspace : null
+      const persona = payload && typeof payload.persona === 'object' && payload.persona !== null ? payload.persona : null
+      const backlog = payload && typeof payload.backlog === 'object' && payload.backlog !== null ? payload.backlog : null
+      const unknown = t('valueUnknown')
+      const presetId = persona && typeof persona.preset === 'string' ? persona.preset
+        : typeof ctx.value.personaPreset === 'string' ? ctx.value.personaPreset : 'default'
+      const presetOption = PRESET_OPTIONS.find(option => option.id === presetId)
+      const workerText = worker === null
+        ? unknown
+        : worker.prewarmRunning === true
+          ? t('workerRunning')
+          : worker.workerCreated === true
+            ? t('workerReady')
+            : t('workerIdle')
+      const backlogCount = backlog === null
+        ? unknown
+        : typeof backlog.pending === 'number' ? String(backlog.pending)
+          : typeof backlog.messages === 'number' ? String(backlog.messages)
+            : typeof backlog.count === 'number' ? String(backlog.count)
+              : Object.values(backlog).reduce((sum, item) => sum + (typeof item === 'number' ? item : 0), 0)
+      const guide = deriveGuideSteps(payload)
+      const allDone = guide.known && guide.steps.every(step => step.done === true)
+      const persistDismiss = (next) => {
+        setDismissed(next)
+        try {
+          if (typeof localStorage !== 'undefined') {
+            if (next) localStorage.setItem(GUIDE_DISMISS_KEY, '1')
+            else localStorage.removeItem(GUIDE_DISMISS_KEY)
+          }
+        } catch { /* private mode etc. — the in-memory state still works */ }
+      }
+      const showGuide = !allDone
+      const guideBody = h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
+        h('p', { style: styles.hint }, t('guideIntro')),
+        ...guide.steps.map((step, index) => {
+          const done = step.done === true
+          const markStyle = Object.assign({}, styles.guideMark, done
+            ? { background: 'var(--dsw-alias-state-success-primary)', color: 'var(--dsw-alias-label-primary-foreground, var(--dsw-alias-bg-base))' }
+            : { border: '1.5px solid var(--dsw-alias-border-l3)', color: 'var(--dsw-alias-label-tertiary)' })
+          return h('div', { key: step.id, style: styles.guideStep },
+            h('span', {
+              style: markStyle,
+              'aria-label': t(done ? 'guideDone' : 'guideTodo'),
+              role: 'img',
+            }, done ? '✓' : String(index + 1)),
+            h('div', { style: styles.guideStepBody },
+              h('span', { style: styles.guideStepTitle }, t(`${step.id}Title`)),
+              h('p', { style: styles.guideStepText }, t(`${step.id}Body`))),
+            h('button', {
+              type: 'button',
+              className: 'qq-supervisor-inline-action',
+              style: Object.assign({}, styles.inlineAction, { alignSelf: 'center', flex: '0 0 auto' }),
+              onClick: () => onNavigate(step.tab),
+            }, `${t('guideOpenTab')} →`))
+        }),
+        allDone ? h('p', { style: styles.saved }, t('guideAllDone')) : null)
+
+      return h('div', { style: styles.section },
+        h('div', { style: Object.assign({}, styles.row, { justifyContent: 'space-between' }) },
+          h('h3', { style: styles.firstSectionHeading }, t('overviewStatusTitle')),
+          h('button', {
+            type: 'button',
+            className: 'qq-supervisor-button',
+            onClick: () => { void reloadSetup() },
+            disabled: setup.phase === 'loading' || setup.phase === 'refreshing',
+            style: Object.assign({}, styles.secondaryButton, setup.phase === 'loading' || setup.phase === 'refreshing' ? styles.disabled : null),
+          }, t('overviewRefresh'))),
+        setup.phase === 'loading' ? h('p', { style: styles.note, role: 'status' }, t('statusLoading')) : null,
+        setup.phase === 'unavailable' ? h('p', { style: styles.warning, role: 'status' }, t('statusUnavailable')) : null,
+        h('div', { style: styles.statGrid },
+          h(StatCard, { key: 'onebot', label: t('statOnebot'), value: onebot === null ? unknown : t(onebot.connected === true ? 'connConnected' : 'connDisconnected') }),
+          h(StatCard, { key: 'self', label: t('statSelfId'), value: onebot && onebot.selfId !== undefined && onebot.selfId !== null && String(onebot.selfId).length > 0 ? String(onebot.selfId) : unknown }),
+          h(StatCard, { key: 'ws', label: t('statWorkspace'), value: workspace && typeof workspace.root === 'string' && workspace.root.length > 0 ? workspace.root : unknown }),
+          h(StatCard, { key: 'persona', label: t('statPersona'), value: presetOption ? t(presetOption.label) : presetId }),
+          h(StatCard, { key: 'worker', label: t('statWorker'), value: workerText }),
+          h(StatCard, { key: 'archive', label: t('statArchive'), value: archive && typeof archive.messages === 'number' ? String(archive.messages) : unknown }),
+          h(StatCard, { key: 'backlog', label: t('statBacklog'), value: String(backlogCount) })),
+        showGuide
+          ? h('div', { style: styles.guideCard },
+            h('div', { style: styles.guideHead },
+              h('h3', { style: styles.firstSectionHeading }, t('guideTitle')),
+              h('button', {
+                type: 'button',
+                className: 'qq-supervisor-inline-action',
+                style: styles.inlineAction,
+                'aria-expanded': !dismissed,
+                'aria-controls': 'qq-supervisor-guide-body',
+                onClick: () => persistDismiss(!dismissed),
+              }, t(dismissed ? 'guideExpand' : 'guideDismiss'))),
+            h('div', { id: 'qq-supervisor-guide-body', hidden: dismissed }, guideBody))
+          : h('p', { style: styles.saved }, t('guideAllDone')))
+    }
+
+    /**
+     * Persona tab: the previous preset-select + slot-textarea logic, preserved.
+     * Drafts live in the shared per-tab store: `personaPreset` plus one text
+     * draft per slot field, so switching presets never loses unsaved text.
+     */
+    function PersonaTab(props) {
+      const { ctx } = props
+      const t = ctx.t
+      const savedPreset = PRESET_OPTIONS.some(option => option.id === ctx.value.personaPreset) ? ctx.value.personaPreset : 'default'
+      const preset = typeof ctx.drafts.personaPreset === 'string' ? ctx.drafts.personaPreset : savedPreset
+      const selected = PRESET_OPTIONS.find(option => option.id === preset) || PRESET_OPTIONS[0]
+      const editable = isFieldEditable('personaPreset', ctx.liveFields, ctx.writable)
+      const textEditable = isFieldEditable(selected.field, ctx.liveFields, ctx.writable)
+      const savedText = typeof ctx.value[selected.field] === 'string' ? ctx.value[selected.field] : ''
+      const activeText = typeof ctx.drafts[selected.field] === 'string' ? ctx.drafts[selected.field] : savedText
+      const custom = preset === 'custom'
+      const canReset = textEditable && !ctx.busy && !ctx.dirty
+      return h('div', { style: styles.section },
+        h('h3', { style: styles.firstSectionHeading }, t('personaSection')),
+        h('div', { style: styles.field },
+          h('div', { style: Object.assign({}, styles.row, { justifyContent: 'space-between' }) },
+            h('label', { htmlFor: 'qq-supervisor-persona-preset', style: styles.label }, t('presetLabel')),
+            editable ? null : h('span', { style: styles.lockedTag, title: t('fieldLockedHint') }, t('fieldLocked'))),
+          h('select', {
+            id: 'qq-supervisor-persona-preset',
+            value: preset,
+            disabled: !editable || ctx.busy,
+            onChange: (event) => ctx.edit('personaPreset', event.target.value),
+            style: styles.select,
+          }, ...PRESET_OPTIONS.map(option => h('option', { key: option.id, value: option.id }, t(option.label)))),
+          h('p', { style: styles.hint }, t('presetHint')),
+          h('p', { style: styles.hint }, t(selected.desc))),
+        h('div', { style: styles.field },
+          h('div', { style: Object.assign({}, styles.row, { justifyContent: 'space-between' }) },
+            h('label', { htmlFor: 'qq-supervisor-persona-prompt', style: styles.label }, t('promptLabel')),
+            textEditable ? null : h('span', { style: styles.lockedTag, title: t('fieldLockedHint') }, t('fieldLocked'))),
+          h('textarea', {
+            id: 'qq-supervisor-persona-prompt',
+            value: activeText,
+            rows: 10,
+            disabled: !textEditable || ctx.busy,
+            placeholder: t('promptPlaceholder'),
+            onChange: (event) => ctx.edit(selected.field, event.target.value),
+            style: styles.textarea,
+            spellCheck: false,
+          }),
+          h('p', { style: styles.hint }, t('promptHint')),
+          activeText.trim().length === 0 ? h('p', { style: styles.note }, t('promptEmpty')) : null,
+          custom || !textEditable ? null : h('button', {
+            type: 'button',
+            className: 'qq-supervisor-inline-action',
+            onClick: () => ctx.resetField(selected.field),
+            disabled: !canReset,
+            title: !canReset && ctx.writable && !ctx.busy ? t('resetBlocked') : undefined,
+            style: Object.assign({}, styles.inlineAction, canReset ? null : styles.disabled),
+          }, t('resetSlot'))),
+        h('p', { style: styles.note }, t('mirrorNote')))
+    }
+
+    /** Prompts & memory tab: the two templates plus byte budgets. */
+    function PromptsTab(props) {
+      const { ctx } = props
+      const t = ctx.t
+      const template = (name, sectionKey, hintKey, extraStyle, emptyKey) => {
+        const editable = isFieldEditable(name, ctx.liveFields, ctx.writable)
+        const saved = typeof ctx.value[name] === 'string' ? ctx.value[name] : ''
+        const text = typeof ctx.drafts[name] === 'string' ? ctx.drafts[name] : saved
+        const canReset = editable && !ctx.busy && !ctx.dirty
+        return h('div', { key: name, style: styles.section },
+          h('div', { style: Object.assign({}, styles.row, { justifyContent: 'space-between' }) },
+            h('h3', { style: styles.sectionHeading }, t(sectionKey)),
+            editable ? null : h('span', { style: styles.lockedTag, title: t('fieldLockedHint') }, t('fieldLocked'))),
+          h('textarea', {
+            'aria-label': t(sectionKey),
+            value: text,
+            rows: name === 'operatingPrompt' ? 14 : 5,
+            disabled: !editable || ctx.busy,
+            onChange: (event) => ctx.edit(name, event.target.value),
+            style: Object.assign({}, styles.textarea, extraStyle),
+            spellCheck: false,
+          }),
+          h('p', { style: styles.hint }, t(hintKey)),
+          emptyKey && text.trim().length === 0 ? h('p', { style: styles.note }, t(emptyKey)) : null,
+          editable ? h('button', {
+            type: 'button',
+            className: 'qq-supervisor-inline-action',
+            onClick: () => ctx.resetField(name),
+            disabled: !canReset,
+            title: !canReset && ctx.writable && !ctx.busy ? t('resetBlocked') : undefined,
+            style: Object.assign({}, styles.inlineAction, canReset ? null : styles.disabled),
+          }, t('resetToDefault')) : null)
+      }
+      return h('div', { style: styles.section },
+        template('operatingPrompt', 'operatingSection', 'operatingHint', styles.textareaTall, 'operatingEmpty'),
+        template('memoryPrompt', 'memorySection', 'memoryHint', styles.textareaShort, null),
+        h('h3', { style: styles.sectionHeading }, t('promptsBudgetGroup')),
+        h(FieldGrid, { names: ['memoryMaxBytes', 'memoryPromptMaxBytes', 'personaPromptMaxBytes', 'personaMaxBytes'], ctx }))
+    }
+
+    /** QQ behavior tab: pacing numbers, send switches, folded style gate. */
+    function BehaviorTab(props) {
+      const { ctx } = props
+      const t = ctx.t
+      const [gateOpen, setGateOpen] = React.useState(false)
+      return h('div', { style: styles.section },
+        h('h3', { style: styles.firstSectionHeading }, t('behaviorDigestGroup')),
+        h(FieldGrid, { names: ['digestIntervalMs', 'digestAfterSendIntervalMs', 'digestMaxBytes', 'pokeDebounceMs'], ctx }),
+        h('h3', { style: styles.sectionHeading }, t('behaviorSendGroup')),
+        h(FieldGrid, { names: ['maxMessageChars', 'fileSendMaxBytes', 'fileSendTimeoutMs'], ctx }),
+        h(SwitchGroup, { names: ['reactionSyncEnabled', 'autoAcceptGroupInvites', 'remindMissingSend'], ctx }),
+        h(FoldSection, {
+          id: 'qq-supervisor-style-gate',
+          title: t('styleGateGroup'),
+          open: gateOpen,
+          onToggle: setGateOpen,
+          notice: h('p', { style: styles.hint }, t('styleGateGroupHint')),
+        },
+        h(SwitchGroup, { names: ['styleGateEnabled'], ctx }),
+        h(FieldGrid, { names: ['styleMaxChars', 'styleMaxConsecutiveText'], ctx })))
+    }
+
+    /** Access tab: four QQ id list editors. */
+    function AccessTab(props) {
+      const { ctx } = props
+      const t = ctx.t
+      return h('div', { style: styles.section },
+        h('h3', { style: styles.firstSectionHeading }, t('tabAccess')),
+        h('p', { style: styles.hint }, t('accessHint')),
+        h(BoundField, { name: 'allowUsers', ctx }),
+        h(BoundField, { name: 'allowGroups', ctx }),
+        h(BoundField, { name: 'denyUsers', ctx }),
+        h(BoundField, { name: 'denyGroups', ctx }))
+    }
+
+    /** Recall & search tab: switches first, advanced tuning folded away. */
+    function RecallTab(props) {
+      const { ctx } = props
+      const t = ctx.t
+      const [advancedOpen, setAdvancedOpen] = React.useState(false)
+      return h('div', { style: styles.section },
+        h('h3', { style: styles.firstSectionHeading }, t('recallSwitchGroup')),
+        h(SwitchGroup, {
+          names: ['autoMemoryRecallEnabled', 'autoMemoryRecallSlangEnabled', 'autoHistoryRecallEnabled', 'autoMemeRecallEnabled', 'memeGalleryEnabled'],
+          ctx,
+        }),
+        h(FoldSection, {
+          id: 'qq-supervisor-recall-advanced',
+          title: t('recallAdvancedGroup'),
+          open: advancedOpen,
+          onToggle: setAdvancedOpen,
+          notice: h('p', { style: styles.hint }, t('recallAdvancedHint')),
+        },
+        h(SwitchGroup, { names: ['historySemanticEnabled'], ctx }),
+        h(FieldGrid, {
+          names: [
+            'autoMemoryRecallTopK', 'autoMemoryRecallMinSimilarity', 'autoMemoryRecallMinScore', 'autoMemoryRecallMaxChars', 'autoMemoryRecallTimeoutMs',
+            'autoMemoryRecallSlangTopK', 'autoMemoryRecallSlangMinSimilarity', 'autoMemoryRecallSlangMinScore',
+            'autoHistoryRecallTopK', 'autoHistoryRecallMinSimilarity', 'autoHistoryRecallMinScore', 'autoHistoryRecallMaxChars',
+            'autoMemeRecallTopK', 'autoMemeRecallMaxChars', 'autoMemeRecallTimeoutMs', 'autoMemeRecallImageMinScore', 'autoMemeRecallTextMinScore',
+            'sessionCompletionSummaryChars',
+          ],
+          ctx,
+        })))
+    }
+
+    /** Media & stickers tab, with the model-path fold carrying a warning. */
+    function MediaTab(props) {
+      const { ctx, setup } = props
+      const t = ctx.t
+      const [pathsOpen, setPathsOpen] = React.useState(false)
+      const payload = setup.phase === 'ready' || setup.phase === 'refreshing' ? setup.payload : null
+      const galleryDir = payload && typeof payload.memeGalleryDir === 'string'
+        ? payload.memeGalleryDir
+        : typeof ctx.value.memeGalleryDir === 'string' ? ctx.value.memeGalleryDir : ''
+      return h('div', { style: styles.section },
+        h('h3', { style: styles.firstSectionHeading }, t('mediaDownloadGroup')),
+        h(SwitchGroup, { names: ['mediaDownload', 'mediaDownloadAmbient'], ctx }),
+        h(FieldGrid, { names: ['mediaMaxBytes', 'mediaTimeoutMs'], ctx }),
+        h('h3', { style: styles.sectionHeading }, t('mediaStickerGroup')),
+        h(BoundField, { name: 'stickerDir', ctx }),
+        h(FieldGrid, { names: ['stickerMaxBytes', 'stickerMaxCount'], ctx }),
+        h('h3', { style: styles.sectionHeading }, t('mediaGalleryGroup')),
+        h(SwitchGroup, { names: ['memeGalleryCaptureAmbient'], ctx }),
+        h(ValueField, {
+          id: 'qq-supervisor-field-memeGalleryDir',
+          label: t('field_memeGalleryDir'),
+          hint: t('hint_memeGalleryDir'),
+          locked: true,
+          lockedLabel: t('fieldLocked'),
+          lockedHint: t('fieldLockedHint'),
+          displayValue: galleryDir || t('valueUnknown'),
+          text: '',
+          onEdit: () => {},
+        }),
+        h(BoundField, { name: 'localDocsDir', ctx }),
+        h(BoundField, { name: 'localDocsFiles', ctx }),
+        h(BoundField, { name: 'slangFile', ctx }),
+        h(FoldSection, {
+          id: 'qq-supervisor-model-paths',
+          title: t('modelPathsGroup'),
+          open: pathsOpen,
+          onToggle: setPathsOpen,
+          notice: h('p', { style: styles.warning, role: 'note' }, t('modelPathsWarning')),
+        },
+        h('div', { style: { display: 'flex', flexDirection: 'column', gap: '14px' } },
+          h(BoundField, { name: 'memoryEmbeddingModelDir', ctx }),
+          h(BoundField, { name: 'stickerEmbeddingModelDir', ctx }),
+          h(BoundField, { name: 'stickerEmbeddingPython', ctx }),
+          h(BoundField, { name: 'stickerEmbeddingIndexFile', ctx }))))
+    }
+
+    /** Connection tab: strictly read-only; never enters form.mutate ops. */
+    function ConnectionTab(props) {
+      const { ctx, setup } = props
+      const t = ctx.t
+      const value = ctx.value
+      const payload = setup.phase === 'ready' || setup.phase === 'refreshing' ? setup.payload : null
+      const pick = (key) => {
+        if (payload && payload[key] !== undefined && payload[key] !== null) return payload[key]
+        if (value[key] !== undefined && value[key] !== null) return value[key]
+        return null
+      }
+      const show = (raw) => raw === null || raw === '' ? t('valueUnknown') : String(raw)
+      const transport = pick('transport')
+      const tokenSource = pick('tokenSource')
+      const tokenEnv = pick('tokenEnv')
+      const tokenText = tokenSource === null
+        ? t('valueUnknown')
+        : typeof tokenSource === 'string' && tokenSource.startsWith('env:')
+          ? fillParams(t('connTokenEnv'), { name: tokenSource.slice(4) })
+          : tokenSource === 'config'
+            ? t('connTokenConfig')
+            : tokenSource === 'none'
+              ? t('connTokenNone')
+              : String(tokenSource)
+      const host = pick('listenHost')
+      const port = pick('listenPort')
+      const path = pick('listenPath')
+      const wsAddress = host !== null && port !== null
+        ? `ws://${host}:${port}${typeof path === 'string' ? path : '/ws'}`
+        : 'ws://127.0.0.1:6199/ws'
+      const rows = [
+        [t('connTransport'), transport === null ? t('valueUnknown') : t(transport === 'client' ? 'connTransportClient' : 'connTransportServer')],
+        [t('connListenHost'), show(host)],
+        [t('connListenPort'), show(port)],
+        [t('connListenPath'), show(path)],
+        [t('connWsUrl'), show(pick('wsUrl'))],
+        [t('connExpectedSelfId'), show(pick('expectedSelfId'))],
+        [t('connTokenSource'), tokenEnv !== null && tokenText === t('valueUnknown') ? fillParams(t('connTokenEnv'), { name: tokenEnv }) : tokenText],
+      ]
+      return h('div', { style: styles.section },
+        h('h3', { style: styles.firstSectionHeading }, t('connectionTitle')),
+        h('p', { style: styles.hint }, t('connectionHint')),
+        h('div', { style: styles.connGrid },
+          ...rows.flatMap(([label, text], index) => [
+            h('span', { key: `l${index}`, style: styles.connLabel }, label),
+            h('span', { key: `v${index}`, style: styles.connValue }, text),
+          ])),
+        h('h3', { style: styles.sectionHeading }, t('napcatGuideTitle')),
+        h('p', { style: styles.hint }, t('napcatGuideBody')),
+        h('div', { style: styles.readOnlyValue, 'aria-label': t('napcatGuideTitle') }, wsAddress))
+    }
+
+    // ---------------------------------------------------------------------
+    // The console card: tab navigation + per-tab drafts, save and reset.
+    // ---------------------------------------------------------------------
+
+    /**
+     * The shared settings describe mirror, when the Host exposes it: its
+     * namespace view carries the serialized Config schema whose meta.volatile
+     * flags are the authoritative live-field set even without setup-status.
+     */
+    function useDescribeFace(describe) {
+      const subscribe = React.useCallback((listener) => {
+        if (describe === null || typeof describe.subscribe !== 'function') return () => {}
+        return describe.subscribe(listener)
+      }, [describe])
+      const getSnapshot = React.useCallback(() => {
+        if (describe === null || typeof describe.getSnapshot !== 'function') return null
+        try { return describe.getSnapshot() } catch { return null }
+      }, [describe])
+      return React.useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+    }
+
+    function SettingsConsole(props) {
       const t = props.t
       const form = props.form
       const snapshot = useFormSnapshot(form)
       const state = snapshot !== null && typeof snapshot === 'object' ? snapshot : {}
       const value = state.value !== null && typeof state.value === 'object' ? state.value : {}
-      const savedPreset = PRESET_OPTIONS.some(option => option.id === value.personaPreset) ? value.personaPreset : 'default'
-      const savedTexts = {}
-      for (const option of PRESET_OPTIONS) {
-        savedTexts[option.id] = typeof value[option.field] === 'string' ? value[option.field] : ''
+      const setupHandle = useSetupStatus()
+      const setup = setupHandle.state
+      const describeSnapshot = useDescribeFace(props.describe ?? null)
+      // Gating precedence: setup-status liveFields > describe-mirror schema
+      // meta.volatile > legacy 17-field fallback. All three agree on a current
+      // Host; each lower tier keeps an older Host safe (read-only extras).
+      let live = resolveLiveFields(setup.phase === 'ready' || setup.phase === 'refreshing' ? setup.payload : null)
+      if (live.legacy) {
+        const view = describeSnapshot !== null && typeof describeSnapshot === 'object' ? describeSnapshot.view : null
+        const namespaces = view !== null && typeof view === 'object' && Array.isArray(view.namespaces) ? view.namespaces : []
+        const entryView = namespaces.find(candidate => candidate !== null && typeof candidate === 'object' && candidate.ns === ENTRY_ID)
+        const schemaNames = entryView !== undefined ? volatileFieldsFromSchema(entryView.schema) : null
+        if (schemaNames !== null && schemaNames.length > 0) live = { fields: new Set(schemaNames), legacy: false }
       }
-      const savedOperating = typeof value.operatingPrompt === 'string' ? value.operatingPrompt : ''
-      const savedMemory = typeof value.memoryPrompt === 'string' ? value.memoryPrompt : ''
-      const savedStickerDir = typeof value.stickerDir === 'string' && value.stickerDir.length > 0 ? value.stickerDir : '.qq-stickers'
-      const savedRemindMissingSend = value.remindMissingSend !== false
+      const writable = state.writable === true
 
-      const [preset, setPreset] = React.useState(savedPreset)
-      const [texts, setTexts] = React.useState(() => Object.assign({}, savedTexts))
-      const [operating, setOperating] = React.useState(savedOperating)
-      const [memory, setMemory] = React.useState(savedMemory)
-      const [stickerDir, setStickerDir] = React.useState(savedStickerDir)
-      const [remindMissingSend, setRemindMissingSend] = React.useState(savedRemindMissingSend)
+      const [tab, setTabState] = React.useState('overview')
+      // One draft map per tab so switching tabs never mixes save groups.
+      const [draftsByTab, setDraftsByTab] = React.useState({})
       const [busy, setBusy] = React.useState(false)
       const [notice, setNotice] = React.useState('')
       const [error, setError] = React.useState('')
@@ -697,241 +2427,204 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         if (lastRevision.current === state.revision) return
         lastRevision.current = state.revision
-        setPreset(savedPreset)
-        setTexts(Object.assign({}, savedTexts))
-        setOperating(savedOperating)
-        setMemory(savedMemory)
-        setStickerDir(savedStickerDir)
-        setRemindMissingSend(savedRemindMissingSend)
+        setDraftsByTab({})
+        setNotice('')
+        setError('')
       }, [state.revision])
 
-      const header = [
-        h('h2', { key: 'title', style: styles.heading }, t('title')),
-        h('p', { key: 'description', style: styles.description }, t('description')),
-      ]
+      const activeDef = TAB_DEFS.find(def => def.id === tab) || TAB_DEFS[0]
+      const drafts = draftsByTab[tab] || {}
+
+      const clearNotice = () => { setNotice(''); setError('') }
+      // Every panel stays mounted (hidden) so drafts, fold state and in-flight
+      // requests survive tab switches; only the selected panel is visible.
+      const setTab = (next) => { setTabState(next); clearNotice() }
+      const editIn = (tabId, name, next) => {
+        setDraftsByTab(current => {
+          const tabDrafts = Object.assign({}, current[tabId] || {})
+          tabDrafts[name] = next
+          return Object.assign({}, current, { [tabId]: tabDrafts })
+        })
+        clearNotice()
+      }
+
+      // Dirty is keyed off staged edits, not planned ops: an invalid draft (or
+      // a draft typed back to the saved value) still counts as unsaved work so
+      // Discard stays available, while Save remains blocked by plan.invalid.
+      const dirty = Object.keys(drafts).length > 0
+      // Per-tab plans keep every panel's Save/Discard state independent even
+      // though all panels stay mounted.
+      const plans = {}
+      for (const def of TAB_DEFS) {
+        plans[def.id] = planTabOps(def.fields, draftsByTab[def.id] || {}, value, live.fields, writable)
+      }
+      const onSaveIn = async (savingTab) => {
+        const savingDef = TAB_DEFS.find(def => def.id === savingTab) || TAB_DEFS[0]
+        const savingDrafts = draftsByTab[savingTab] || {}
+        const renderedPlan = plans[savingTab]
+        if (!writable || busy || renderedPlan.ops.length === 0 || renderedPlan.invalid) return
+        // Re-plan from the latest snapshot so a concurrent revision bump never
+        // sends stale ops; the fence still uses the freshest revision.
+        const current = form.getSnapshot()
+        const freshValue = current !== null && typeof current === 'object' && current.value !== null && typeof current.value === 'object'
+          ? current.value
+          : value
+        const freshPlan = planTabOps(savingDef.fields, savingDrafts, freshValue, live.fields, current.writable === true)
+        if (freshPlan.invalid || freshPlan.ops.length === 0) return
+        clearNotice()
+        setBusy(true)
+        try {
+          const ok = await form.mutate(freshPlan.ops, current.revision)
+          if (ok) {
+            setNotice('saved')
+            setDraftsByTab(currentDrafts => {
+              const next = Object.assign({}, currentDrafts)
+              delete next[savingTab]
+              return next
+            })
+          } else {
+            setError('saveFailed')
+          }
+        } catch {
+          setError('saveFailed')
+        } finally {
+          setBusy(false)
+        }
+      }
+      const onDiscardIn = (discardingTab) => {
+        setDraftsByTab(currentDrafts => {
+          const next = Object.assign({}, currentDrafts)
+          delete next[discardingTab]
+          return next
+        })
+        setNotice('discarded')
+        setError('')
+      }
+      const resetFieldIn = async (tabId, name) => {
+        const tabDirty = Object.keys(draftsByTab[tabId] || {}).length > 0
+        if (!writable || busy || tabDirty) return
+        if (!isFieldEditable(name, live.fields, writable)) return
+        clearNotice()
+        setBusy(true)
+        try {
+          const ok = await form.unset(name)
+          if (ok) setNotice('resetDone')
+          else setError('saveFailed')
+        } catch {
+          setError('saveFailed')
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      // One binding context per tab: hidden panels keep rendering against
+      // their own drafts so a save on the visible tab never touches them.
+      const ctxFor = (tabId) => ({
+        t,
+        value,
+        writable,
+        busy,
+        dirty: Object.keys(draftsByTab[tabId] || {}).length > 0,
+        drafts: draftsByTab[tabId] || {},
+        liveFields: live.fields,
+        edit: (name, next) => editIn(tabId, name, next),
+        resetField: (name) => resetFieldIn(tabId, name),
+        save: () => onSaveIn(tabId),
+        discard: () => onDiscardIn(tabId),
+        plan: plans[tabId],
+        saveDisabled: !writable || busy || plans[tabId].ops.length === 0 || plans[tabId].invalid,
+        notice,
+        error,
+      })
+
+      const header = h('div', { style: styles.header },
+        h('div', { style: styles.headingRow },
+          h('h2', { style: styles.heading }, t('title')),
+          h(ConnectionBadge, {
+            t,
+            connected: setup.payload && typeof setup.payload.onebot === 'object' && setup.payload.onebot !== null
+              && typeof setup.payload.onebot.connected === 'boolean'
+              ? setup.payload.onebot.connected
+              : null,
+          })),
+        h('p', { style: styles.description }, t('description')))
 
       if (state.status !== 'ready') {
         return h('div', { style: styles.root, 'data-qq-supervisor-settings': 'true' },
-          h('div', { style: styles.header }, ...header),
+          h('style', null, STYLE_CSS),
+          header,
           h('p', { style: styles.note }, t(state.status === 'unavailable' ? 'unavailable' : 'loading')))
       }
 
-      const writable = state.writable === true
-      const custom = preset === 'custom'
-      const activeText = typeof texts[preset] === 'string' ? texts[preset] : ''
-      const personaDirty = PRESET_OPTIONS.some(option => texts[option.id] !== savedTexts[option.id])
-      const dirty = preset !== savedPreset || personaDirty || operating !== savedOperating
-        || memory !== savedMemory || stickerDir !== savedStickerDir
-        || remindMissingSend !== savedRemindMissingSend
-      const emptyPreset = PRESET_OPTIONS.some(option => option.id !== 'custom'
-        && texts[option.id] !== savedTexts[option.id]
-        && texts[option.id].trim().length === 0)
-      const emptyCustom = custom && activeText.trim().length === 0
-      const emptyOperating = operating !== savedOperating && operating.trim().length === 0
-      const emptyStickerDir = stickerDir.trim().length === 0
-      const selected = PRESET_OPTIONS.find(option => option.id === preset) || PRESET_OPTIONS[0]
-      const saveDisabled = !writable || busy || !dirty || emptyPreset || emptyCustom || emptyOperating || emptyStickerDir
-      const canReset = writable && !busy && !dirty
+      const tabItems = TAB_DEFS.map(def => ({
+        value: def.id,
+        label: t(`tab${def.id.charAt(0).toUpperCase()}${def.id.slice(1)}`),
+        id: `qq-supervisor-tab-${def.id}`,
+        panelId: `qq-supervisor-panel-${def.id}`,
+      }))
 
-      const clearNotice = () => {
-        setNotice('')
-        setError('')
-      }
-      const onPreset = (event) => {
-        setPreset(event.target.value)
-        clearNotice()
-      }
-      const onPrompt = (event) => {
-        const next = event.target.value
-        setTexts(current => Object.assign({}, current, { [preset]: next }))
-        clearNotice()
-      }
-      const onOperating = (event) => {
-        setOperating(event.target.value)
-        clearNotice()
-      }
-      const onMemory = (event) => {
-        setMemory(event.target.value)
-        clearNotice()
-      }
-      const onStickerDir = (event) => {
-        setStickerDir(event.target.value)
-        clearNotice()
-      }
-      const onRemindMissingSend = (event) => {
-        setRemindMissingSend(event.target.checked)
-        clearNotice()
-      }
-      const onSave = async () => {
-        if (saveDisabled) return
-        setNotice('')
-        setError('')
-        setBusy(true)
-        try {
-          const ops = []
-          if (preset !== savedPreset) ops.push({ op: 'set', path: ['personaPreset'], value: preset })
-          for (const option of PRESET_OPTIONS) {
-            if (texts[option.id] !== savedTexts[option.id]) {
-              ops.push({ op: 'set', path: [option.field], value: texts[option.id] })
-            }
-          }
-          if (operating !== savedOperating) ops.push({ op: 'set', path: ['operatingPrompt'], value: operating })
-          if (memory !== savedMemory) ops.push({ op: 'set', path: ['memoryPrompt'], value: memory })
-          if (stickerDir !== savedStickerDir) ops.push({ op: 'set', path: ['stickerDir'], value: stickerDir.trim() })
-          if (remindMissingSend !== savedRemindMissingSend) ops.push({ op: 'set', path: ['remindMissingSend'], value: remindMissingSend })
-          if (ops.length === 0) return
-          const current = form.getSnapshot()
-          const ok = await form.mutate(ops, current.revision)
-          if (ok) setNotice('saved')
-          else setError('saveFailed')
-        } catch (saveError) {
-          setError('saveFailed')
-        } finally {
-          setBusy(false)
-        }
-      }
-      const onReset = async (field) => {
-        if (!canReset) return
-        setNotice('')
-        setError('')
-        setBusy(true)
-        try {
-          const ok = await form.unset(field)
-          if (ok) setNotice('resetDone')
-          else setError('saveFailed')
-        } catch (resetError) {
-          setError('saveFailed')
-        } finally {
-          setBusy(false)
-        }
-      }
-      const resetButton = (field, label, key) => h('button', {
-        key,
-        type: 'button',
-        onClick: () => onReset(field),
-        disabled: !canReset,
-        title: !canReset && writable && !busy ? t('resetBlocked') : undefined,
-        style: Object.assign({}, styles.inlineAction, canReset ? null : styles.disabled),
-      }, t(label))
+      // All nine panels stay mounted; only the selected one is visible. This
+      // keeps per-tab component state (folds, workspace selection, in-flight
+      // loads) alive across tab switches, mirroring FoldSection's hidden-body
+      // pattern at the panel level.
+      const panelBody = (id) => id === 'overview'
+        ? h(OverviewTab, { ctx: ctxFor(id), setup, reloadSetup: setupHandle.reload, onNavigate: setTab })
+        : id === 'persona'
+          ? h(PersonaTab, { ctx: ctxFor(id) })
+          : id === 'prompts'
+            ? h(PromptsTab, { ctx: ctxFor(id) })
+            : id === 'behavior'
+              ? h(BehaviorTab, { ctx: ctxFor(id) })
+              : id === 'access'
+                ? h(AccessTab, { ctx: ctxFor(id) })
+                : id === 'recall'
+                  ? h(RecallTab, { ctx: ctxFor(id) })
+                  : id === 'media'
+                    ? h(MediaTab, { ctx: ctxFor(id), setup })
+                    : id === 'workspace'
+                      ? h(WorkspaceEditor, { t })
+                      : h(ConnectionTab, { ctx: ctxFor(id), setup })
 
-      const personaSection = h('div', { key: 'persona', style: styles.section },
-        h('h3', { style: styles.sectionHeading }, t('personaSection')),
-        h('div', { style: styles.field },
-          h('label', { htmlFor: 'qq-supervisor-persona-preset', style: styles.label }, t('presetLabel')),
-          h('select', {
-            id: 'qq-supervisor-persona-preset',
-            value: preset,
-            disabled: !writable || busy,
-            onChange: onPreset,
-            style: styles.select,
-          }, ...PRESET_OPTIONS.map(option => h('option', { key: option.id, value: option.id }, t(option.label)))),
-          h('p', { style: styles.hint }, t('presetHint')),
-          h('p', { style: styles.hint }, t(selected.desc))),
-        h('div', { style: styles.field },
-          h('label', { htmlFor: 'qq-supervisor-persona-prompt', style: styles.label }, t('promptLabel')),
-          h('textarea', {
-            id: 'qq-supervisor-persona-prompt',
-            value: activeText,
-            rows: 10,
-            disabled: !writable || busy,
-            placeholder: t('promptPlaceholder'),
-            onChange: onPrompt,
-            style: styles.textarea,
-            spellCheck: false,
-          }),
-          h('p', { style: styles.hint }, t('promptHint')),
-          activeText.trim().length === 0 ? h('p', { style: styles.note }, t('promptEmpty')) : null,
-          custom ? null : resetButton(selected.field, 'resetSlot', 'reset-persona')))
-
-      const operatingSection = h('div', { key: 'operating', style: styles.section },
-        h('h3', { style: styles.sectionHeading }, t('operatingSection')),
-        h('textarea', {
-          'aria-label': t('operatingSection'),
-          value: operating,
-          rows: 14,
-          disabled: !writable || busy,
-          onChange: onOperating,
-          style: Object.assign({}, styles.textarea, styles.textareaTall),
-          spellCheck: false,
-        }),
-        h('p', { style: styles.hint }, t('operatingHint')),
-        operating.trim().length === 0 ? h('p', { style: styles.note }, t('operatingEmpty')) : null,
-        resetButton('operatingPrompt', 'resetToDefault', 'reset-operating'))
-
-      const memorySection = h('div', { key: 'memory', style: styles.section },
-        h('h3', { style: styles.sectionHeading }, t('memorySection')),
-        h('textarea', {
-          'aria-label': t('memorySection'),
-          value: memory,
-          rows: 5,
-          disabled: !writable || busy,
-          onChange: onMemory,
-          style: Object.assign({}, styles.textarea, styles.textareaShort),
-          spellCheck: false,
-        }),
-        h('p', { style: styles.hint }, t('memoryHint')),
-        resetButton('memoryPrompt', 'resetToDefault', 'reset-memory'))
-
-      const stickerSection = h('div', { key: 'sticker', style: styles.section },
-        h('h3', { style: styles.sectionHeading }, t('stickerSection')),
-        h('div', { style: styles.field },
-          h('label', { htmlFor: 'qq-supervisor-sticker-dir', style: styles.label }, t('stickerDirLabel')),
-          h('input', {
-            id: 'qq-supervisor-sticker-dir',
-            type: 'text',
-            value: stickerDir,
-            disabled: !writable || busy,
-            placeholder: '.qq-stickers',
-            onChange: onStickerDir,
-            style: styles.input,
-            spellCheck: false,
-          }),
-          h('p', { style: styles.hint }, t('stickerDirHint')),
-          emptyStickerDir ? h('p', { style: styles.note }, t('stickerDirEmpty')) : null,
-          resetButton('stickerDir', 'resetToDefault', 'reset-sticker')))
-
-      const remindSection = h('div', { key: 'remind', style: styles.section },
-        h('h3', { style: styles.sectionHeading }, t('remindSection')),
-        h('div', { style: styles.field },
-          h('label', { htmlFor: 'qq-supervisor-remind-missing-send', style: styles.label },
-            h('input', {
-              id: 'qq-supervisor-remind-missing-send',
-              type: 'checkbox',
-              checked: remindMissingSend,
-              disabled: !writable || busy,
-              onChange: onRemindMissingSend,
-              style: { marginRight: '8px' },
-            }),
-            t('remindLabel')),
-          h('p', { style: styles.hint }, t('remindHint')),
-          resetButton('remindMissingSend', 'resetToDefault', 'reset-remind')))
-
+      const showActions = activeDef.fields.length > 0
       const children = [
-        h(WorkspaceEditor, { key: 'workspace-editor', t }),
-        personaSection,
-        operatingSection,
-        memorySection,
-        stickerSection,
-        remindSection,
+        h(SegmentedTabs, { key: 'tabs', items: tabItems, value: tab, onChange: setTab, label: t('tabsLabel') }),
+        live.legacy ? h('p', { key: 'legacy', style: styles.note }, t('legacyNotice')) : null,
+        ...TAB_DEFS.map(def => h('div', {
+          key: `panel-${def.id}`,
+          id: `qq-supervisor-panel-${def.id}`,
+          role: 'tabpanel',
+          'aria-labelledby': `qq-supervisor-tab-${def.id}`,
+          hidden: def.id !== tab,
+          style: def.id === tab ? styles.section : { display: 'none' },
+        }, panelBody(def.id))),
       ]
-
-      children.push(h('div', { key: 'actions', style: styles.actions },
-        h('button', {
-          type: 'button',
-          onClick: onSave,
-          disabled: saveDisabled,
-          style: Object.assign({}, styles.save, saveDisabled ? styles.disabled : null),
-        }, busy ? t('saving') : t('save')),
-        notice ? h('span', { key: 'notice', style: styles.saved }, t(notice)) : null,
-        error ? h('span', { key: 'error', style: styles.error }, t(error)) : null))
-
+      if (showActions) {
+        children.push(h('div', { key: 'actions', style: styles.actions },
+          h('button', {
+            type: 'button',
+            className: 'qq-supervisor-button',
+            onClick: () => { void onSave() },
+            disabled: saveDisabled,
+            'aria-busy': busy,
+            style: Object.assign({}, styles.save, saveDisabled ? styles.disabled : null),
+          }, busy ? t('saving') : t('save')),
+          h('button', {
+            type: 'button',
+            className: 'qq-supervisor-button',
+            onClick: onDiscard,
+            disabled: busy || !dirty,
+            style: Object.assign({}, styles.secondaryButton, busy || !dirty ? styles.disabled : null),
+          }, t('discard')),
+          notice ? h('span', { key: 'notice', style: styles.saved, role: 'status' }, t(notice)) : null,
+          error ? h('span', { key: 'error', style: styles.error, role: 'alert' }, t(error)) : null))
+      }
       if (!writable) {
         children.push(h('p', { key: 'readonly', style: styles.warning }, t('readOnly')))
       }
-      children.push(h('p', { key: 'mirror', style: styles.note }, t('mirrorNote')))
 
       return h('div', { style: styles.root, 'data-qq-supervisor-settings': 'true' },
-        h('div', { style: styles.header }, ...header),
+        h('style', null, STYLE_CSS),
+        header,
         h('div', { style: styles.card }, ...children))
     }
 
@@ -941,17 +2634,45 @@ window.__ModuleLoader__.load({
       const t = ctx.locale.bind(NS)
       ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'qq-supervisor-settings: dictionaries')
       const form = ctx.configForms.get(ENTRY_ID)
+      // Optional describe face: older Hosts without it keep the legacy gating.
+      let describe = null
+      try {
+        if (typeof ctx.configForms.describe === 'function') describe = ctx.configForms.describe()
+      } catch { describe = null }
       ctx.slots.inject('settings.section', () => ctx.slots.register({
         name: 'settings.section',
         id: 'qq-supervisor',
         order: 60,
         label: () => t('title'),
         locale: NS,
-        inject: () => ({ form }),
-      }, PersonaSettingsCard))
+        inject: () => ({ form, describe }),
+      }, SettingsConsole))
     }
 
-    module.exports = { name: 'qq-supervisor-settings', apply, inject }
+    module.exports = {
+      name: 'qq-supervisor-settings',
+      apply,
+      inject,
+      // Pure helpers surfaced for unit tests (test/client.test.js).
+      __test: {
+        LEGACY_LIVE_FIELDS,
+        BAKED_FIELDS,
+        FIELDS,
+        TAB_DEFS,
+        GUIDE_DISMISS_KEY,
+        resolveLiveFields,
+        isFieldEditable,
+        parseNumericDraft,
+        formatFieldValue,
+        savedBoolean,
+        listDraftOf,
+        cleanListDraft,
+        sameList,
+        fillParams,
+        planTabOps,
+        deriveGuideSteps,
+      },
+    }
     return module.exports
   },
 })
