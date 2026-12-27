@@ -257,6 +257,31 @@ test('legacy live-field fallback is the complete 17-field list', () => {
   assert.equal(empty.fields.size, 0)
 })
 
+test('volatile fields can be read off the describe-mirror schema envelope', () => {
+  const { volatileFieldsFromSchema, LEGACY_LIVE_FIELDS } = loadExports().__test
+  // schema.toJSON() wire shape: { uid, refs: { [uid]: node, ... } } with a number uid.
+  const envelope = {
+    uid: 1,
+    refs: {
+      1: { type: 'object', meta: {}, dict: { digestIntervalMs: 2, transport: 3, allowUsers: 4 } },
+      2: { type: 'number', meta: { volatile: true, default: 300000 } },
+      3: { type: 'string', meta: { default: 'server' } },
+      4: { type: 'array', meta: { volatile: true }, inner: 5 },
+    },
+  }
+  assert.deepEqual(realm(volatileFieldsFromSchema(envelope)), ['digestIntervalMs', 'allowUsers'])
+  // A plain nested envelope (no refs) is accepted too.
+  assert.deepEqual(realm(volatileFieldsFromSchema({
+    meta: {}, dict: { personaPreset: { meta: { volatile: true } }, transport: { meta: {} } },
+  })), ['personaPreset'])
+  // Unreadable envelopes return null so the caller keeps its legacy fallback.
+  for (const bad of [null, undefined, {}, { uid: 1, refs: {} }, { meta: {}, dict: null }]) {
+    assert.equal(volatileFieldsFromSchema(bad), null)
+  }
+  // The real Host envelope also marks every legacy field volatile; sanity-check the names exist.
+  assert.ok(LEGACY_LIVE_FIELDS.every(name => typeof name === 'string'))
+})
+
 test('field gating requires live membership, writable document, and non-baked field', () => {
   const { isFieldEditable, BAKED_FIELDS } = loadExports().__test
   const live = new Set(['digestIntervalMs', 'transport'])
