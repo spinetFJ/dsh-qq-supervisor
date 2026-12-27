@@ -2611,19 +2611,21 @@ window.__ModuleLoader__.load({
         }, panelBody(def.id))),
       ]
       if (showActions) {
+        const activePlan = plans[tab]
+        const activeSaveDisabled = !writable || busy || activePlan.ops.length === 0 || activePlan.invalid
         children.push(h('div', { key: 'actions', style: styles.actions },
           h('button', {
             type: 'button',
             className: 'qq-supervisor-button',
-            onClick: () => { void onSave() },
-            disabled: saveDisabled,
+            onClick: () => { void onSaveIn(tab) },
+            disabled: activeSaveDisabled,
             'aria-busy': busy,
-            style: Object.assign({}, styles.save, saveDisabled ? styles.disabled : null),
+            style: Object.assign({}, styles.save, activeSaveDisabled ? styles.disabled : null),
           }, busy ? t('saving') : t('save')),
           h('button', {
             type: 'button',
             className: 'qq-supervisor-button',
-            onClick: onDiscard,
+            onClick: () => onDiscardIn(tab),
             disabled: busy || !dirty,
             style: Object.assign({}, styles.secondaryButton, busy || !dirty ? styles.disabled : null),
           }, t('discard')),
@@ -2673,6 +2675,7 @@ window.__ModuleLoader__.load({
         TAB_DEFS,
         GUIDE_DISMISS_KEY,
         resolveLiveFields,
+        volatileFieldsFromSchema,
         isFieldEditable,
         parseNumericDraft,
         formatFieldValue,
