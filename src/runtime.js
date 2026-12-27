@@ -7,7 +7,6 @@
 
 import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs/promises'
-import os from 'node:os'
 import path from 'node:path'
 import { OneBotClient } from './onebot/client.js'
 import { normalizeMessageEvent, normalizePokeEvent } from './onebot/records.js'
@@ -18,7 +17,6 @@ import { parseChatKey } from './lib/keys.js'
 import { opaqueQqId, positiveNumericId } from './lib/qq-ids.js'
 import { passesAccess, resolveConfig } from './config.js'
 import { readMediaSource, resolveMediaRoot, saveMediaBytes, sniffImageType } from './media.js'
-import { moveDirectoryContents, moveFileSafely } from './fs-migrate.js'
 import {
   filterContacts,
   normalizeFriends,
@@ -34,7 +32,7 @@ import {
   BUFFER_KEY,
   INBOX_KEY,
 } from './state.js'
-import { ensureMemoryFile, replaceMemory, memoryPath } from './memory.js'
+import { memoryPath } from './memory.js'
 import {
   DEFAULT_PERSONA,
   replacePersona,
@@ -42,16 +40,6 @@ import {
   personaPath,
 } from './persona.js'
 import { PERSONA_PROMPT_FIELDS, findPersonaPreset, listPersonaPresets, presetText } from './personas.js'
-import {
-  WORKSPACE_EDIT_MAX_BYTES,
-  assertWorkspaceRevision,
-  listWorkspaceFiles,
-  normalizeWorkspaceRelativePath,
-  readWorkspaceFile,
-  workspaceEditError,
-  writeWorkspaceFile,
-} from './workspace-editor.js'
-import { WORKSPACE_ROUTE_PREFIX, createWorkspaceHandler } from './workspace-route.js'
 import { buildTools } from './tools/index.js'
 import { ApprovalRelay } from './approval-relay.js'
 import { clipUtf8, formatLocalIso, splitText } from './lib/text.js'
@@ -73,6 +61,7 @@ import { ReactionsService } from './services/reactions-service.js'
 import { AutoRecallService } from './services/auto-recall-service.js'
 import { MemoryService } from './services/memory-service.js'
 import { SupervisorSessionService } from './services/supervisor-session-service.js'
+import { WorkspaceService } from './services/workspace-service.js'
 import { LocalDocsIndex } from './local-docs.js'
 import { installSupervisorSelfReloadGuard } from './safe-reload.js'
 import { assertQqStyleSendAllowed } from './qq-style-gate.js'
@@ -92,7 +81,6 @@ import { OWNER_QQ } from './owner.js'
 import {
   isOrdinarySessionAgent,
 } from './session-notifications.js'
-import { attachSessionToWorkspace, ensureWorkspace, workspaceMainDirectory, workspaceTitleForPath } from './dsh/workspace.js'
 import { lookupService } from './dsh/services.js'
 import { DSH_EVENTS, subscribe } from './dsh/events.js'
 
@@ -230,6 +218,10 @@ export class QQSupervisorRuntime {
     // attachment), self-compaction and completion notices live in their own
     // service; all shared state stays on this runtime (service.rt).
     this.supervisorSessionService = new SupervisorSessionService(this)
+    // Workspace subsystem (settings editor/route, root restore/prepare/apply,
+    // membership/create/status, qq_cd migration and settings relocation) lives
+    // in its own service; all shared state stays on this runtime (service.rt).
+    this.workspaceService = new WorkspaceService(this)
   }
 
   log(level, ...args) {
@@ -331,7 +323,7 @@ export class QQSupervisorRuntime {
     this.importLedgerIntoHistory()
     const startMeta = this.domain.table('meta').get(META_KEY) ?? { ...DEFAULT_META }
     await this.restoreWorkspaceRoot(startMeta)
-    await this.#prepareWorkspace()
+    await this.prepareWorkspace()
 
     const meta = this.domain.table('meta').get(META_KEY) ?? startMeta
     this.sessionId = meta.supervisorSessionId
@@ -391,7 +383,7 @@ export class QQSupervisorRuntime {
     })
 
     this.relay.install()
-    this.#installWorkspaceRoute()
+    this.installWorkspaceRoute()
 
     if (this.config.transport === 'client' && !this.config.wsUrl) {
       this.log('error', 'transport is "client" but wsUrl is empty; OneBot link will not start')
@@ -851,75 +843,19 @@ export class QQSupervisorRuntime {
   }
 
   /** Expose the workspace panel's owner-only API on the Web GUI's HTTP carrier. */
-  #installWorkspaceRoute() {
-    const web = lookupService(this.ctx, 'webServer')
-    if (web === undefined || typeof web.register !== 'function') return
-    try {
-      const dispose = web.register({
-        kind: 'prefix',
-        path: WORKSPACE_ROUTE_PREFIX,
-        auth: 'required',
-        handler: createWorkspaceHandler(this),
-      })
-      this.offWorkspaceRoute = typeof dispose === 'function' ? dispose : undefined
-    } catch (error) {
-      this.log('warn', `could not register the workspace settings route: ${String(error?.message ?? error)}`)
-    }
-  }
+  installWorkspaceRoute() { return this.workspaceService.installWorkspaceRoute() }
 
   /** Apply a new plugin workspace root without moving any files. */
-  #applyWorkspaceRoot(root) {
-    this.workspaceRoot = root
-    this.memoryPath = memoryPath(root, this.config.memoryFile)
-    this.personaPath = personaPath(root, this.config.personaFile)
-    this.mediaRoot = resolveMediaRoot(root, this.config.mediaDir)
-    this.lastStickerRoot = this.stickerRoot()
-  }
+  applyWorkspaceRoot(root) { return this.workspaceService.applyWorkspaceRoot(root) }
 
   /**
    * A qq_cd migration persists the new root in meta. Use it on the next start
    * only while the configured cwd has not changed since the migration.
    */
-  async restoreWorkspaceRoot(meta) {
-    if (typeof meta?.workspaceCwd !== 'string' || meta.workspaceCwd.length === 0) return
-    if (meta.workspaceConfigCwd !== this.config.cwd) return
-    if (meta.workspaceCwd === this.workspaceRoot) return
-    try {
-      const info = await fs.stat(meta.workspaceCwd)
-      if (!info.isDirectory()) return
-    } catch (error) {
-      this.log('warn', `saved supervisor workspace ${meta.workspaceCwd} is unavailable; using configured cwd: ${String(error?.message ?? error)}`)
-      return
-    }
-    this.#applyWorkspaceRoot(meta.workspaceCwd)
-  }
+  async restoreWorkspaceRoot(meta) { return await this.workspaceService.restoreWorkspaceRoot(meta) }
 
-  async #prepareWorkspace() {
-    try {
-      await fs.mkdir(this.workspaceRoot, { recursive: true })
-    } catch (error) {
-      this.log('error', `cannot create supervisor workspace ${this.workspaceRoot}: ${String(error?.message ?? error)}`)
-      throw error
-    }
-    try {
-      await fs.mkdir(this.mediaRoot, { recursive: true })
-    } catch (error) {
-      this.log('warn', `cannot create media directory ${this.mediaRoot}: ${String(error?.message ?? error)}`)
-    }
-    try {
-      await fs.mkdir(this.stickerRoot(), { recursive: true })
-    } catch (error) {
-      this.log('warn', `cannot create sticker directory ${this.stickerRoot()}: ${String(error?.message ?? error)}`)
-    }
-    await ensureMemoryFile(this.workspaceRoot, this.config.memoryFile)
-    await this.syncPersonaMirror(true)
-    await this.refreshMemory()
-    try {
-      await ensureWorkspace(lookupService(this.ctx, 'workspaceRegistry'), this.workspaceRoot)
-    } catch (error) {
-      this.log('warn', `workspace registration skipped: ${String(error?.message ?? error)}`)
-    }
-  }
+  /** Create the workspace/media/sticker directories and load memory/persona; implementation lives in WorkspaceService. */
+  async prepareWorkspace() { return await this.workspaceService.prepareWorkspace() }
 
   /**
    * Account the supervisor session in its Workspace so the DSH sidebar lists
@@ -927,13 +863,7 @@ export class QQSupervisorRuntime {
    * only a create({ workspaceId }) request or an explicit attachSession does.
    * attachSession validates the stored cwd and is idempotent.
    */
-  async ensureWorkspaceMembership(sessionId) {
-    return await attachSessionToWorkspace(lookupService(this.ctx, 'workspaceRegistry'), {
-      cwd: this.workspaceRoot,
-      sessionId,
-      log: message => this.log('warn', message),
-    })
-  }
+  async ensureWorkspaceMembership(sessionId) { return await this.workspaceService.ensureWorkspaceMembership(sessionId) }
 
   // -------------------------------------------------------------------------
   // Inbound OneBot events
@@ -1862,7 +1792,7 @@ export class QQSupervisorRuntime {
     const mode = resolveImageSearchMode({ mode: input.mode, hasImage: rawPath.length > 0 || rawUrl.length > 0 })
     let imageBase64
     if (rawPath.length > 0) {
-      const cwd = this.#currentDirectory(input.agent)
+      const cwd = this.currentDirectory(input.agent)
       const absolute = path.isAbsolute(rawPath) ? rawPath : path.resolve(cwd, rawPath)
       let stat
       try {
@@ -2051,70 +1981,21 @@ export class QQSupervisorRuntime {
   /** @param {string} spec */
   async readStickerForSend(spec) { return await this.stickerService.readStickerForSend(spec) }
 
-  /** Current working directory of the calling supervisor session (public bridge; stays here until the workspace step). */
-  currentDirectory(agent) { return this.#currentDirectory(agent) }
-
-  /** Current working directory of the calling supervisor session. */
-  #currentDirectory(agent) {
-    const service = lookupService(this.ctx, 'workingDirectory') ?? (agent?.ctx ? lookupService(agent.ctx, 'workingDirectory') : undefined)
-    try {
-      if (service !== undefined && typeof service.get === 'function' && agent?.session !== undefined) {
-        const cwd = service.get(agent.session)
-        if (typeof cwd === 'string' && cwd.length > 0) return cwd
-      }
-    } catch { /* fall through to the plugin workspace */ }
-    return this.workspaceRoot
-  }
+  /** Current working directory of the calling supervisor session; implementation lives in WorkspaceService. */
+  currentDirectory(agent) { return this.workspaceService.currentDirectory(agent) }
 
   // -------------------------------------------------------------------------
-  // Editable workspace (settings page + owner-only HTTP route)
+  // Editable workspace (delegates; implementations live in WorkspaceService)
   // -------------------------------------------------------------------------
-
-  /** @param {string} normalized */
-  #workspaceFileKind(normalized) {
-    if (normalized === this.config.memoryFile) return 'memory'
-    if (normalized === this.config.personaFile) return 'persona'
-    return 'file'
-  }
 
   /**
    * Contents of the settings-page workspace panel: the current root, the
    * special file names and a bounded recursive text-file listing.
    */
-  async workspaceState() {
-    const listing = await listWorkspaceFiles(this.workspaceRoot, {
-      maxFiles: 1000,
-      maxEditableBytes: WORKSPACE_EDIT_MAX_BYTES,
-    })
-    const priority = new Map([[this.config.memoryFile, 0], [this.config.personaFile, 1]])
-    const files = listing.files.slice().sort((left, right) =>
-      (priority.get(left.path) ?? 2) - (priority.get(right.path) ?? 2)
-      || left.path.localeCompare(right.path))
-    return {
-      root: this.workspaceRoot,
-      memoryFile: this.config.memoryFile,
-      personaFile: this.config.personaFile,
-      mediaDir: this.mediaRoot,
-      stickerDir: this.stickerRoot(),
-      maxEditBytes: WORKSPACE_EDIT_MAX_BYTES,
-      files,
-      truncated: listing.truncated,
-    }
-  }
+  async workspaceState() { return await this.workspaceService.workspaceState() }
 
   /** @param {unknown} relativePath */
-  async workspaceReadFile(relativePath) {
-    const normalized = normalizeWorkspaceRelativePath(relativePath)
-    const kind = this.#workspaceFileKind(normalized)
-    const file = await readWorkspaceFile(this.workspaceRoot, normalized)
-    return {
-      ...file,
-      kind,
-      maxBytes: kind === 'memory'
-        ? this.config.memoryMaxBytes
-        : kind === 'persona' ? this.config.personaMaxBytes : WORKSPACE_EDIT_MAX_BYTES,
-    }
-  }
+  async workspaceReadFile(relativePath) { return await this.workspaceService.workspaceReadFile(relativePath) }
 
   /**
    * Save one text file from the workspace panel. Ordinary files are written
@@ -2124,214 +2005,10 @@ export class QQSupervisorRuntime {
    *
    * @param {{ path?: unknown, content?: unknown, expectedRevision?: unknown }} input
    */
-  async workspaceWriteFile(input = {}) {
-    const normalized = normalizeWorkspaceRelativePath(input.path)
-    if (typeof input.content !== 'string') {
-      throw workspaceEditError('WORKSPACE_INVALID_CONTENT', 'file content must be a string')
-    }
-    const content = input.content
-    const expectedRevision = typeof input.expectedRevision === 'string' && input.expectedRevision.length > 0
-      ? input.expectedRevision
-      : null
-    const kind = this.#workspaceFileKind(normalized)
-    const bytes = Buffer.byteLength(content, 'utf8')
-
-    if (kind === 'memory') {
-      if (bytes > this.config.memoryMaxBytes) {
-        throw workspaceEditError('WORKSPACE_FILE_TOO_LARGE', `memory would be ${bytes} bytes, over the ${this.config.memoryMaxBytes}-byte limit`)
-      }
-      await assertWorkspaceRevision(this.workspaceRoot, normalized, expectedRevision)
-      await replaceMemory(this.workspaceRoot, this.config.memoryFile, content, this.config.memoryMaxBytes)
-      await this.refreshMemory()
-      const file = await readWorkspaceFile(this.workspaceRoot, normalized)
-      return { ...file, kind, refreshed: true, maxBytes: this.config.memoryMaxBytes }
-    }
-
-    if (kind === 'persona') {
-      if (content.trim().length === 0) {
-        throw workspaceEditError('WORKSPACE_INVALID_CONTENT', 'the persona text cannot be empty')
-      }
-      if (bytes > this.config.personaMaxBytes) {
-        throw workspaceEditError('WORKSPACE_FILE_TOO_LARGE', `persona would be ${bytes} bytes, over the ${this.config.personaMaxBytes}-byte limit`)
-      }
-      await assertWorkspaceRevision(this.workspaceRoot, normalized, expectedRevision)
-      const active = this.effectivePersona()
-      const value = content.replace(/\r\n/g, '\n').trimEnd()
-      if (Buffer.byteLength(value, 'utf8') > this.config.personaMaxBytes) {
-        throw workspaceEditError('WORKSPACE_FILE_TOO_LARGE', `persona would exceed the ${this.config.personaMaxBytes}-byte limit`)
-      }
-      const field = active.id === 'custom' ? 'personaPrompt' : PERSONA_PROMPT_FIELDS[active.id]
-      await this.#updatePluginConfig({ [field]: value })
-      await this.syncPersonaMirror(true)
-      const file = await readWorkspaceFile(this.workspaceRoot, normalized)
-      return {
-        ...file,
-        kind,
-        applied: true,
-        preset: this.effectivePersona().id,
-        maxBytes: this.config.personaMaxBytes,
-      }
-    }
-
-    const file = await writeWorkspaceFile(this.workspaceRoot, normalized, content, expectedRevision, {
-      maxBytes: WORKSPACE_EDIT_MAX_BYTES,
-    })
-    return { ...file, kind }
-  }
-
-  /** Whether the active supervisor session is actually accounted by the DSH
-   * workspace for the current root (its stored header cwd matches). */
-  async #sessionBelongsToWorkspace() {
-    const sessionId = this.sessionId
-    if (typeof sessionId !== 'string' || sessionId.length === 0) return false
-    const registry = lookupService(this.ctx, 'workspaceRegistry')
-    if (registry !== undefined && typeof registry.resolveByPath === 'function') {
-      try {
-        const workspace = await registry.resolveByPath(this.workspaceRoot)
-        if (workspace !== undefined) {
-          return Array.isArray(workspace.sessionIds)
-            && workspace.sessionIds.some(id => String(id) === String(sessionId))
-        }
-      } catch { /* fall through to the immutable session header */ }
-    }
-    const headerCwd = lookupService(this.ctx, 'agents')?.get?.(sessionId)?.session?.header?.cwd
-    if (typeof headerCwd !== 'string') return false
-    try {
-      return (await fs.realpath(headerCwd)) === (await fs.realpath(this.workspaceRoot))
-    } catch {
-      return path.resolve(headerCwd) === path.resolve(this.workspaceRoot)
-    }
-  }
-
-  /**
-   * Resolve a workspace directory. The agent tool can create a missing
-   * directory (including parents); the settings panel keeps its existing
-   * existing-directory-only contract. A leading "~" expands to the user's
-   * home directory so the agent does not need a separate shell call for it.
-   * @param {unknown} target
-   * @param {{ create?: boolean }} [options]
-   */
-  async #resolveWorkspaceDirectory(target, options = {}) {
-    const raw = typeof target === 'string' ? target.trim() : ''
-    if (raw.length === 0) {
-      throw workspaceEditError('WORKSPACE_INVALID_PATH', 'workspace directory must be a non-empty path')
-    }
-    if (raw.includes('\0')) {
-      throw workspaceEditError('WORKSPACE_INVALID_PATH', 'workspace directory must not contain a NUL byte')
-    }
-    const expanded = raw === '~' || raw.startsWith('~/') || raw.startsWith('~\\')
-      ? path.join(os.homedir(), raw.slice(2))
-      : raw
-    const absolute = path.isAbsolute(expanded) ? expanded : path.resolve(this.workspaceRoot, expanded)
-    let info
-    let created = false
-    try {
-      info = await fs.stat(absolute)
-    } catch (error) {
-      if (error?.code === 'ENOTDIR') {
-        throw workspaceEditError('WORKSPACE_DIRECTORY_NOT_FOUND', `workspace path is not a directory: ${absolute}`)
-      }
-      if (error?.code !== 'ENOENT') throw error
-      if (options.create !== true) {
-        throw workspaceEditError('WORKSPACE_DIRECTORY_NOT_FOUND', `workspace directory does not exist: ${absolute}`)
-      }
-      try {
-        await fs.mkdir(absolute, { recursive: true })
-        created = true
-        info = await fs.stat(absolute)
-      } catch (mkdirError) {
-        throw workspaceEditError(
-          'WORKSPACE_CREATE_FAILED',
-          `cannot create workspace directory ${absolute}: ${String(mkdirError?.message ?? mkdirError)}`,
-          { cause: mkdirError },
-        )
-      }
-    }
-    if (!info.isDirectory()) {
-      throw workspaceEditError('WORKSPACE_DIRECTORY_NOT_FOUND', `workspace path is not a directory: ${absolute}`)
-    }
-    let nextRoot
-    try {
-      nextRoot = await fs.realpath(absolute)
-    } catch (error) {
-      throw workspaceEditError('WORKSPACE_DIRECTORY_NOT_FOUND', `workspace directory is unavailable: ${absolute}`, { cause: error })
-    }
-    return { absolute, nextRoot, created }
-  }
-
-  /** @param {string} first @param {string} second */
-  async #sameWorkspaceDirectory(first, second) {
-    try {
-      return (await fs.realpath(first)) === (await fs.realpath(second))
-    } catch {
-      return path.resolve(first) === path.resolve(second)
-    }
-  }
-
-  /** @param {unknown} value */
-  #normalizeWorkspaceTitle(value) {
-    if (typeof value !== 'string') throw new Error('workspace title must be a string')
-    const title = value.trim()
-    if (title.length === 0) throw new Error('workspace title must not be empty')
-    if ([...title].length > 80) throw new Error('workspace title must be at most 80 characters')
-    if (/[\u0000-\u001f\u007f]/.test(title)) throw new Error('workspace title must not contain control characters')
-    return title
-  }
-
-  /**
-   * Move files and rebind the supervisor to a new session/workspace. The
-   * caller has already fenced workspace changes (workspaceSwitch) and checked
-   * that the old agent is not running.
-   * @param {{ nextRoot: string, previousRoot: string, previousSessionId: string | undefined, oldAgent: any, sameDirectory: boolean }} options
-   */
-  async #switchWorkspace({ nextRoot, previousRoot, previousSessionId, oldAgent, sameDirectory }) {
-    const migration = sameDirectory ? undefined : await this.#migrateWorkspaceRoot(nextRoot)
-    // #migrateWorkspaceRoot has already moved the files and applied the new
-    // root. Prefer a forked copy of the previous supervisor history whose
-    // immutable header cwd is nextRoot; only a fresh session with no
-    // completed turn left to copy falls back to a blank session.
-    let historyCopied = false
-    let newAgent
-    if (typeof previousSessionId === 'string' && previousSessionId.length > 0) {
-      try {
-        newAgent = await this.forkSupervisorSession(previousSessionId)
-        historyCopied = newAgent !== undefined
-      } catch (error) {
-        this.log('warn', `could not copy supervisor history from ${previousSessionId}: ${String(error?.message ?? error)}`)
-      }
-    }
-    if (newAgent === undefined) newAgent = await this.createSupervisorSession()
-    if (oldAgent !== undefined) this.detachAgent(oldAgent)
-    const archive = historyCopied
-      ? await this.archiveSupersededSupervisorSessions(previousSessionId)
-      : { archived: [], errors: [] }
-    return {
-      cwd: nextRoot,
-      previous: previousRoot,
-      root: this.workspaceRoot,
-      sessionId: this.sessionId,
-      previousSessionId,
-      sessionRebound: true,
-      historyCopied,
-      archivedSessions: archive.archived,
-      archiveErrors: archive.errors,
-      ...(migration === undefined ? {} : { migration }),
-    }
-  }
+  async workspaceWriteFile(input = {}) { return await this.workspaceService.workspaceWriteFile(input) }
 
   /** Current supervisor workspace and session (read-only). */
-  async workspaceStatus() {
-    let workspace
-    try {
-      workspace = await lookupService(this.ctx, 'workspaceRegistry')?.resolveByPath?.(this.workspaceRoot)
-    } catch { /* the current root and session are still useful without a registry lookup */ }
-    return compact({
-      root: this.workspaceRoot,
-      workspaceId: workspace?.id,
-      title: workspace?.title,
-      sessionId: this.sessionId,
-    })
-  }
+  async workspaceStatus() { return await this.workspaceService.workspaceStatus() }
 
   /**
    * Create a genuinely new, independent DSH workspace for the supervisor.
@@ -2343,49 +2020,7 @@ export class QQSupervisorRuntime {
    * @param {unknown} target
    * @param {unknown} title
    */
-  async createWorkspace(target, title) {
-    if (this.stopping) throw new Error('the QQ supervisor is stopping')
-    const registry = lookupService(this.ctx, 'workspaceRegistry')
-    if (
-      registry === undefined
-      || typeof registry.resolveByPath !== 'function'
-      || typeof registry.create !== 'function'
-    ) {
-      throw new Error('the DSH workspace registry is unavailable in this profile')
-    }
-    const chosenTitle = title === undefined ? undefined : this.#normalizeWorkspaceTitle(title)
-    const prepared = await this.#resolveWorkspaceDirectory(target, { create: true })
-    const existing = await registry.resolveByPath(prepared.nextRoot)
-    if (existing !== undefined) {
-      throw workspaceEditError(
-        'WORKSPACE_ALREADY_EXISTS',
-        `"${prepared.nextRoot}" is already a DSH workspace titled "${existing.title}". Choose a different directory; qq_workspace never renames, reuses or replaces an existing workspace.`,
-        { workspaceId: existing.id, workspacePath: workspaceMainDirectory(registry, existing, undefined) },
-      )
-    }
-    let workspace
-    try {
-      workspace = await registry.create(prepared.nextRoot, chosenTitle ?? workspaceTitleForPath(prepared.nextRoot))
-    } catch (error) {
-      throw workspaceEditError(
-        'WORKSPACE_CREATE_FAILED',
-        `cannot register DSH workspace at ${prepared.nextRoot}: ${String(error?.message ?? error)}`,
-        { cause: error },
-      )
-    }
-    return {
-      state: 'created',
-      created: true,
-      workspaceCreated: true,
-      workspaceId: workspace.id,
-      title: workspace.title,
-      path: workspaceMainDirectory(registry, workspace, prepared.nextRoot),
-      createdDirectory: prepared.created,
-      // The supervisor stays exactly where it was; the new workspace is empty.
-      supervisorWorkspaceRoot: this.workspaceRoot,
-      supervisorSessionId: this.sessionId,
-    }
-  }
+  async createWorkspace(target, title) { return await this.workspaceService.createWorkspace(target, title) }
 
   /**
    * Move the supervisor workspace from the settings page. Files use the same
@@ -2396,40 +2031,7 @@ export class QQSupervisorRuntime {
    * session (and its history) in the old workspace.
    * @param {unknown} target
    */
-  async relocateWorkspaceFromSettings(target) {
-    if (this.workspaceSwitch !== undefined) {
-      throw workspaceEditError('WORKSPACE_BUSY', 'a workspace switch is already in progress')
-    }
-    const previousRoot = this.workspaceRoot
-    const previousSessionId = this.sessionId
-    const task = (async () => {
-      const prepared = await this.#resolveWorkspaceDirectory(target, { create: false })
-      const nextRoot = prepared.nextRoot
-      const sameDirectory = await this.#sameWorkspaceDirectory(previousRoot, nextRoot)
-      if (sameDirectory && await this.#sessionBelongsToWorkspace()) {
-        return {
-          cwd: previousRoot,
-          previous: previousRoot,
-          root: previousRoot,
-          sessionId: this.sessionId,
-          previousSessionId: this.sessionId,
-          reused: true,
-        }
-      }
-      const oldAgent = lookupService(this.ctx, 'agents')?.get?.(previousSessionId)
-      if (oldAgent?.status === 'running') {
-        throw workspaceEditError('WORKSPACE_BUSY', 'the QQ supervisor is handling a turn; wait for it to finish before switching workspace')
-      }
-      return await this.#switchWorkspace({ nextRoot, previousRoot, previousSessionId, oldAgent, sameDirectory })
-    })()
-    this.workspaceSwitch = task
-    try {
-      return await task
-    } finally {
-      if (this.workspaceSwitch === task) this.workspaceSwitch = undefined
-      this.schedulePump()
-    }
-  }
+  async relocateWorkspaceFromSettings(target) { return await this.workspaceService.relocateWorkspaceFromSettings(target) }
 
   // -------------------------------------------------------------------------
   // QQ attachments and remote history
@@ -2711,84 +2313,6 @@ export class QQSupervisorRuntime {
   }
 
   /**
-   * Move the plugin-owned state files when a working directory changes.
-   * Only MEMORY.md, PERSONA.md and the media/sticker cache directories move;
-   * unrelated project files are never touched.
-   * @param {string} nextRoot
-   */
-  async #migrateWorkspaceRoot(nextRoot) {
-    const oldRoot = this.workspaceRoot
-    if (oldRoot === nextRoot) return undefined
-    try {
-      const [oldReal, nextReal] = await Promise.all([fs.realpath(oldRoot), fs.realpath(nextRoot)])
-      if (oldReal === nextReal) {
-        this.#applyWorkspaceRoot(nextRoot)
-        return undefined
-      }
-    } catch { /* proceed with the normal migration below */ }
-    await this.stickerMigration.catch(() => {})
-    const summary = {
-      migrated: true,
-      from: oldRoot,
-      to: nextRoot,
-      stateFiles: [],
-      directories: [],
-      errors: [],
-    }
-    const memoryTarget = memoryPath(nextRoot, this.config.memoryFile)
-    const personaTarget = personaPath(nextRoot, this.config.personaFile)
-    const mediaTarget = resolveMediaRoot(nextRoot, this.config.mediaDir)
-    const stickerTarget = resolveMediaRoot(nextRoot, this.config.stickerDir)
-    const oldStickerRoot = this.lastStickerRoot
-    for (const [kind, from, to] of [
-      ['memory', this.memoryPath, memoryTarget],
-      ['persona', this.personaPath, personaTarget],
-    ]) {
-      try {
-        summary.stateFiles.push({ kind, ...(await moveFileSafely(from, to)) })
-      } catch (error) {
-        summary.errors.push({ path: from, message: String(error?.message ?? error) })
-      }
-    }
-    for (const [kind, from, to] of [
-      ['media', this.mediaRoot, mediaTarget],
-      ['stickers', oldStickerRoot, stickerTarget],
-    ]) {
-      if (from === to) continue
-      try {
-        const stats = await moveDirectoryContents(from, to)
-        summary.directories.push({ kind, ...stats })
-        summary.errors.push(...stats.errors)
-      } catch (error) {
-        summary.errors.push({ path: from, message: String(error?.message ?? error) })
-      }
-    }
-    this.#applyWorkspaceRoot(nextRoot)
-    try { await fs.mkdir(this.mediaRoot, { recursive: true }) } catch (error) {
-      summary.errors.push({ path: this.mediaRoot, message: String(error?.message ?? error) })
-    }
-    try { await fs.mkdir(this.stickerRoot(), { recursive: true }) } catch (error) {
-      summary.errors.push({ path: this.stickerRoot(), message: String(error?.message ?? error) })
-    }
-    await ensureMemoryFile(this.workspaceRoot, this.config.memoryFile)
-    await this.syncPersonaMirror(true)
-    await this.refreshMemory()
-    try {
-      await this.domain.table('meta').update(META_KEY, current => ({
-        ...current,
-        workspaceCwd: nextRoot,
-        workspaceConfigCwd: this.config.cwd,
-      }))
-    } catch (error) {
-      summary.errors.push({ path: this.workspaceRoot, message: `could not persist workspace root: ${String(error?.message ?? error)}` })
-    }
-    for (const error of summary.errors) {
-      this.log('warn', `workspace migration problem at ${error.path}: ${error.message}`)
-    }
-    return summary
-  }
-
-  /**
    * Change the supervisor session's working directory for DSH file/shell
    * tools. The plugin's MEMORY.md, PERSONA.md, media cache and sticker cache
    * automatically move with it. The new root is persisted for the next start.
@@ -2800,24 +2324,7 @@ export class QQSupervisorRuntime {
    * @param {string | undefined} target
    * @param {AbortSignal | undefined} signal
    */
-  async changeWorkingDirectory(agent, target, signal) {
-    const service = lookupService(this.ctx, 'workingDirectory') ?? (agent?.ctx ? lookupService(agent.ctx, 'workingDirectory') : undefined)
-    if (service === undefined || typeof service.get !== 'function' || typeof service.set !== 'function') {
-      throw new Error('the DSH working-directory service is unavailable in this profile')
-    }
-    const session = agent?.session
-    if (session === undefined) throw new Error('no supervisor session is available')
-    if (target === undefined || target === null || String(target).length === 0) {
-      return { cwd: service.get(session) }
-    }
-    if (this.workspaceSwitch !== undefined) {
-      throw workspaceEditError('WORKSPACE_BUSY', 'a workspace switch is in progress; do not change the working directory until it finishes')
-    }
-    const previous = service.get(session)
-    const cwd = await service.set(agent, String(target), signal)
-    const migration = await this.#migrateWorkspaceRoot(cwd)
-    return { cwd, previous, ...(migration === undefined ? {} : { migration }) }
-  }
+  async changeWorkingDirectory(agent, target, signal) { return await this.workspaceService.changeWorkingDirectory(agent, target, signal) }
 
   /**
    * Tool-owned last-mile content finalizer for qq_chat. DSH replaces a
@@ -3157,7 +2664,7 @@ export class QQSupervisorRuntime {
 
     const rawPath = typeof input.file === 'string' ? input.file.trim() : ''
     if (rawPath.length === 0) throw new Error('file must be a path to a local file')
-    const absolute = path.resolve(this.#currentDirectory(input.agent), rawPath)
+    const absolute = path.resolve(this.currentDirectory(input.agent), rawPath)
     let stats
     try {
       stats = await fs.stat(absolute)
@@ -3587,6 +3094,8 @@ export class QQSupervisorRuntime {
    * Persist live persona fields through the official config editor. Volatile
    * fields update in place in the Loader; the plugin is not remounted.
    */
+  updatePluginConfig(patch) { return this.#updatePluginConfig(patch) }
+
   async #updatePluginConfig(patch) {
     const editor = lookupService(this.ctx, 'configEditor')
     const entry = this.ctx.fiber?.entry
