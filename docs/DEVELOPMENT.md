@@ -47,6 +47,7 @@ test/helpers/harness.js   共享测试脚手架（fakeDomain/makeFakeCtx/makeFak
 - **内存闸门（2026-12-27 21:36 崩溃教训）**：本机 16GB 物理内存、~26GB 提交上限。跑测试前必查空闲虚拟内存（`Get-CimInstance Win32_OperatingSystem` 的 FreeVirtualMemory）：**定向测试 ≥3GB，全量 ≥6GB**；不足就等空闲再跑，严禁与大型游戏/应用叠加硬跑。当日全量测试 + Cookie Clicker + 宿主 + 模型 worker 耗尽提交内存，Resource-Exhaustion-Detector 事件 2004，宿主退出码 4294930435——此前同码崩溃（双 worker 并存）本质也是提交内存耗尽。
 - 测试环境（NODE_TEST_CONTEXT）下 StickerEmbeddingWorker 拒绝真实 spawn；需要真实 spawn/kill 路径的测试用 Node 可执行文件当替身并显式 `QQ_TEST_ALLOW_GPU=1`。
 - 新测试用 `test/helpers/harness.js`，不再手写 ctx/domain stub；不改既有断言来"让测试过"。
+- **客户端测试不渲染**：test/client.test.js 的 fakeReact.createElement 返回 null，只验证注册/字典/纯函数，**抓不到渲染期错误**（曾发生 tabs 切换引用未定义变量导致整页白屏）。client.js 的 UI 改动必须在浏览器刷新后逐标签点验，或补真实渲染冒烟测试。
 - 每个改动提交前：定向测试全过；阶段性合并后跑一次全量（跑前查显存余量与宿主 PID，跑后复核）。
 - test-state-isolation.test.js 会内嵌重跑全量验证不污染默认 DSH 状态，勿删勿并行化。
 
