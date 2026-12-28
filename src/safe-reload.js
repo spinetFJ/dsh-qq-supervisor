@@ -15,7 +15,7 @@
  * wrapper. The last active record restores the original prototype methods.
  */
 
-export const QQ_SUPERVISOR_PACKAGE_NAME = '@local/dsh-qq-supervisor'
+export const QQ_SUPERVISOR_PACKAGE_NAME = 'dsh-qq-supervisor'
 export const QQ_SUPERVISOR_ENTRY_ID = 'include:qq-supervisor'
 export const QQ_SUPERVISOR_BUSY_RELOAD_CODE = 'QQ_SUPERVISOR_RELOAD_BUSY'
 export const QQ_SUPERVISOR_SELF_RELOAD_CODE = 'QQ_SUPERVISOR_SELF_RELOAD_REFUSED'

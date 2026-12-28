@@ -1,5 +1,5 @@
 /**
- * Browser half of @local/dsh-qq-supervisor.
+ * Browser half of dsh-qq-supervisor.
  *
  * Registers one settings.section ("QQ 总控") rendered as a nine-tab settings
  * console plus a first-install setup guide. Every editable control writes only
@@ -19,7 +19,9 @@
  * packages do not get DSH's TypeScript client build pipeline.
  */
 window.__ModuleLoader__.load({
-  id: '@local/dsh-qq-supervisor',
+  // The client module id must equal the package name: the Host resolves the
+  // browser bundle for the `dsh-qq-supervisor` profile bundle by this id.
+  id: 'dsh-qq-supervisor',
   factory: (require) => {
     const React = require('react')
     const module = { exports: {} }

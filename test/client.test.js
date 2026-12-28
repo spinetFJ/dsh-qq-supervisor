@@ -44,7 +44,7 @@ function loadExports() {
 
 test('client module registers the QQ supervisor settings section', () => {
   const definition = loadClientModule()
-  assert.equal(definition.id, '@local/dsh-qq-supervisor')
+  assert.equal(definition.id, 'dsh-qq-supervisor')
   const exports = definition.factory(name => {
     if (name === 'react') return fakeReact
     throw new Error(`unexpected require ${name}`)

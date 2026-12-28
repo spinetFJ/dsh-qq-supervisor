@@ -1,5 +1,5 @@
 /**
- * @local/dsh-qq-supervisor — Host entry.
+ * dsh-qq-supervisor — Host entry.
  *
  * One persistent DSH "QQ supervisor" session is fed by an OneBot 11 link
  * (NapCat and compatible implementations). The session gets a lean set of
