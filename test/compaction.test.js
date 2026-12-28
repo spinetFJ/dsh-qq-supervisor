@@ -19,6 +19,10 @@ function makeRuntime({ agent, commands, compaction, onRequest } = {}) {
     },
     on() { return () => {} },
   }
+  // DSH 0.4 behaviour: reading an uninjected service as a ctx property throws.
+  Object.defineProperty(ctx, 'compaction', {
+    get() { throw new Error('cannot get property "compaction" without inject') },
+  })
   const runtime = new QQSupervisorRuntime(ctx, { cwd: process.cwd(), sessionCompletionNotify: false })
   runtime.started = true
   runtime.stopping = false
@@ -150,6 +154,42 @@ test('self-compaction falls back to the scoped compaction service and reports no
   assert.equal(failedRuntime.lastSelfCompaction.status, 'failed')
   assert.equal(failedRuntime.selfCompactionPending, false)
   assert.match(failedRuntime.lastSelfCompaction.text, /could not produce a useful summary/)
+})
+
+test('0.4: compaction never reads ctx.compaction as a property (isolated service stays behind ctx.get)', async () => {
+  // Simulate a DSH 0.4 agent context where the preset's isolated compaction
+  // service is not reachable through ctx.get and the property read would throw
+  // "cannot get property compaction without inject". The /compact command on
+  // the global commands service is the supported route.
+  const agent = makeAgent()
+  let propertyReads = 0
+  agent.ctx = {
+    get() { return undefined },
+  }
+  Object.defineProperty(agent.ctx, 'compaction', {
+    get() { propertyReads += 1; throw new Error('cannot get property "compaction" without inject') },
+  })
+  const calls = []
+  const commands = {
+    find(_agent, name) { return name === 'compact' ? { name: 'compact' } : undefined },
+    async execute(...args) {
+      calls.push(args)
+      return { commandId: 'cmd-04', result: { kind: 'success', text: 'Compacted 4 history items (~100 tokens).' } }
+    },
+  }
+  const runtime = makeRuntime({ agent, commands })
+
+  const scheduled = runtime.requestSelfCompaction()
+  assert.equal(scheduled.status, 'scheduled')
+  assert.equal(scheduled.when, 'after_current_turn')
+  assert.equal(propertyReads, 0, 'the throwing compaction property must never be read')
+
+  agent.status = 'idle'
+  runtime.observeAgentStatus(agent, 'idle')
+  await runtime.selfCompactionTask
+  assert.equal(propertyReads, 0)
+  assert.equal(calls.length, 1, 'the native /compact command runs after the turn becomes idle')
+  assert.equal(runtime.lastSelfCompaction.status, 'compacted')
 })
 
 test('compact rejects other sessions, unavailable compaction, and the tool action forwards only the supervisor id', async () => {

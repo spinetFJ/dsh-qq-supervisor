@@ -484,7 +484,16 @@ export class SupervisorSessionService {
       commandAvailable = typeof commands?.execute === 'function'
         && (typeof commands.find !== 'function' || commands.find(agent, 'compact') !== undefined)
     } catch { /* the direct compaction service below is still usable */ }
-    const compaction = (agent?.ctx ? lookupService(agent.ctx, 'compaction') : undefined) ?? lookupService(this.rt.ctx, 'compaction')
+    // DSH 0.4 isolates the preset's compaction service: a plain `ctx.compaction`
+    // property read throws `cannot get property "compaction" without inject`.
+    // Only the non-throwing optional lookup `ctx.get('compaction')` is safe
+    // here; the normal path is the agent's own `/compact` command above, and
+    // the direct service is just a fallback when that command is unavailable.
+    const optionalCompaction = (ctx) => {
+      if (ctx === null || ctx === undefined || typeof ctx.get !== 'function') return undefined
+      try { return ctx.get('compaction') } catch { return undefined }
+    }
+    const compaction = optionalCompaction(agent?.ctx) ?? optionalCompaction(this.rt.ctx)
     return {
       commands,
       hasCommand: commandAvailable,
