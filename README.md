@@ -4,6 +4,8 @@ OneBot 11 QQ supervisor plugin for [DeepSeek Harness](https://github.com/deepsee
 
 把已登录的 NapCat（或兼容 OneBot 11 的实现）接到 DSH 中**一个长期存在的「QQ 总控」会话**。主人的私聊 / 群内 @ 消息立即唤醒总控，群内未 @ 的消息按间隔合成摘要；总控在 QQ 与 DSH 之间收发消息、查看和操作所有 DSH 会话、处理审批与提问、管理设置 / 插件 / 定时任务，也能直接读写文件、联网搜索、运行 Shell。复杂的编码 / 调研工作可派给其它 DSH 会话，结果通过 `qq_chat` 发回 QQ。
 
+**关键词 / Topics**：`dsh` · `deepseek-harness` · `dsh-plugin` · `qq` · `qq-bot` · `onebot` · `onebot11` · `napcat` · `qq-supervisor` · `ai-agent`
+
 ## 功能特性
 
 ### 消息收发（`qq_chat`）
