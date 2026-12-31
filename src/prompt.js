@@ -27,9 +27,11 @@ export const DEFAULT_OPERATING_PROMPT = "## 每轮核心：QQ、权限与路由\
 
 /**
  * Template for the memory block rendered at the end of the operating prompt.
- * `{{memory}}` is replaced with the bounded MEMORY.md text. A template
- * without the token still gets the memory appended at the end. An empty
- * template removes the memory section completely.
+ * The block is only rendered when `memoryInjectEnabled === true` (default
+ * false: MEMORY.md is recalled on demand instead). `{{memory}}` is replaced
+ * with the bounded MEMORY.md text. A template without the token still gets
+ * the memory appended at the end. An empty template removes the memory
+ * section completely, even when the switch is on.
  */
 export const DEFAULT_MEMORY_PROMPT = [
   '## 长期记忆（MEMORY.md 当前内容）',
@@ -66,7 +68,11 @@ export function buildPromptText(runtime) {
     text += `\n\n当前设置：群聊摘要间隔约 ${intervalMinutes} 分钟；用 qq_chat send 发出消息后，下一轮${afterSendText}后检查，未再发送则之后恢复 ${intervalMinutes} 分钟；你的 DSH 会话 ID 是 ${runtime.sessionId ?? '尚未初始化'}。${styleStatus}`
     const memory = typeof runtime.memoryText === 'string' ? runtime.memoryText : ''
     const template = typeof config.memoryPrompt === 'string' ? config.memoryPrompt : DEFAULT_MEMORY_PROMPT
-    if (template.trim().length > 0) {
+    // Default-off switch: MEMORY.md is only injected every turn when
+    // memoryInjectEnabled is strictly true. Automatic recall, thought-side
+    // send recall and manual qq_memory read/search are unaffected; the cache
+    // runtime.memoryText keeps being refreshed by the memory service.
+    if (config.memoryInjectEnabled === true && template.trim().length > 0) {
       const maxBytes = config.memoryPromptMaxBytes ?? 8192
       const rendered = memory.trim().length > 0 ? memoryForPrompt(memory, maxBytes) : ''
       const section = template.includes('{{memory}}')

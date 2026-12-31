@@ -37,7 +37,7 @@ OneBot 11 QQ supervisor plugin for [DeepSeek Harness](https://github.com/deepsee
 
 ### 记忆、人格与工作区
 
-- **长期记忆**：工作区 `MEMORY.md` 由 `qq_memory` 维护（read / append / search / reindex / status）；`slang_append` 把群梗表格行写入独立的 `群梗摘录.md`。`search` 用本地 CPU 中文 embedding（BGE-small-zh）做只读语义召回，模型需预先放在本机（默认 `E:/models/qq-memory-embedding`，可配置），运行时不下载权重、不调用云 embedding。
+- **长期记忆**：工作区 `MEMORY.md` 由 `qq_memory` 维护（read / append / search / reindex / status）；`slang_append` 把群梗表格行写入独立的 `群梗摘录.md`。`search` 用本地 CPU 中文 embedding（BGE-small-zh）做只读语义召回，模型需预先放在本机（默认 `E:/models/qq-memory-embedding`，可配置），运行时不下载权重、不调用云 embedding。**每轮全量注入 MEMORY.md 默认关闭**（设置 `memoryInjectEnabled=false`）：系统提示不再每轮附带 MEMORY.md 区块，由自动记忆召回按需取片段，手动 `qq_memory read/search` 照常；需要恢复旧行为时开启该开关（即每轮按 `memoryPrompt` 模板追加受 `memoryPromptMaxBytes` 限制的全量区块）。
 - **人格**：4 套内置预设（默认总控 + 3 个社区鲸鱼娘预设，见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）+ 自定义槽位；`qq_persona` 或设置页切换 / 改写，人格渲染在系统提示最前面，只决定语气称呼，不能推翻权限规则。
 - **工作区**：`qq_cd` 切换工作目录（自动迁移 MEMORY / PERSONA / 媒体 / 表情包缓存）；`qq_workspace` 新建独立空工作区；设置页可直接编辑工作区文本文件、迁移工作区根目录（fork 旧会话历史到新会话，旧会话自动归档）。
 
@@ -129,7 +129,8 @@ allowGroups: ["20002"]       # 可信群
 | `allowUsers` / `allowGroups` / `denyUsers` / `denyGroups` | `[]` | 准入白 / 黑名单，deny 优先 |
 | `digestIntervalMs` / `digestAfterSendIntervalMs` | `300000` / `30000` | 群未 @ 摘要间隔；发消息后下一轮提前 |
 | `personaPreset` / `personaPrompt` ⚡ | `default` / 空 | 人格预设或自定义 |
-| `operatingPrompt` / `memoryPrompt` ⚡ | 内置 | 操作规则 / 记忆模板（留空关闭记忆区） |
+| `operatingPrompt` / `memoryPrompt` ⚡ | 内置 | 操作规则 / 记忆模板（模板留空关闭记忆区；是否渲染还受 `memoryInjectEnabled` 控制） |
+| `memoryInjectEnabled` ⚡ | `false` | 长期记忆每轮全量注入开关。默认 `false`：不把整份 `MEMORY.md` 追加到操作提示词末尾（包括模板里的维护说明），依赖自动记忆召回（`autoMemoryRecall*`）+ 手动 `qq_memory read/search`；自动召回、发送前思考侧召回、手动 read/search 均不受影响。设为 `true` 恢复旧行为：每轮把受 `memoryPromptMaxBytes` 限制的全量 `MEMORY.md` 区块按 `memoryPrompt` 模板追加到操作提示词末尾（模板留空仍不渲染）。volatile，保存即时生效 |
 | `mediaDir` / `stickerDir` ⚡ | `.qq-media` / `.qq-stickers` | 媒体与表情包缓存目录 |
 | `memoryEmbeddingModelDir` | `E:/models/qq-memory-embedding` | 本地 BGE ONNX 模型目录（可配置示例，需预先放置，不自动下载） |
 | `stickerEmbeddingEnabled` | `true` | 共享 Qwen3-VL 多模态嵌入总开关 |

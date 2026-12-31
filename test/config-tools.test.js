@@ -251,6 +251,7 @@ const VOLATILE_BOOL_FIELDS = [
   'historySemanticEnabled',
   'stickerEmbeddingEnabled',
   'sessionCompletionNotify',
+  'memoryInjectEnabled',
 ]
 const VOLATILE_STRING_DEFAULT_FIELDS = [
   'localDocsDir',
@@ -292,7 +293,7 @@ test('extended boolean settings are volatile with their documented semantics', (
   for (const key of [...VOLATILE_BOOL_FIELDS, 'mediaDownloadAmbient', 'apiEmbeddingEnabled', 'localEmbeddingEnabled']) {
     assert.equal(Config.dict[key].meta.volatile, true, `${key} is volatile`)
     assert.equal(typeof validated[key].get, 'function', `${key} validates to a holder`)
-    const strictTrue = key === 'mediaDownloadAmbient' || key === 'apiEmbeddingEnabled'
+    const strictTrue = key === 'mediaDownloadAmbient' || key === 'apiEmbeddingEnabled' || key === 'memoryInjectEnabled'
     let value = Config.dict[key].meta.default
     const live = resolveConfig({ [key]: { get: () => value } })
     assert.equal(live[key], value, `${key} reads the holder`)
@@ -581,6 +582,50 @@ test('local embedding switch is a volatile default-on boolean read live', () => 
   })
   assert.equal(both.localEmbeddingEnabled, false)
   assert.equal(both.apiEmbeddingEnabled, false)
+})
+
+test('memoryInjectEnabled is a volatile strict-true default-off switch read live', () => {
+  const validated = Config({})
+  assert.equal(Config.dict.memoryInjectEnabled.meta.volatile, true, 'memoryInjectEnabled is volatile')
+  assert.equal(Config.dict.memoryInjectEnabled.meta.default, false, 'per-turn MEMORY.md injection is off by default')
+  assert.equal(typeof validated.memoryInjectEnabled.get, 'function', 'validates to a live holder')
+  assert.equal(validated.memoryInjectEnabled.get(), false, 'the validated default holder reads false')
+  assert.match(Config.dict.memoryInjectEnabled.meta.description, /memoryPromptMaxBytes/)
+  assert.match(Config.dict.memoryInjectEnabled.meta.description, /qq_memory read\/search/)
+  assert.match(Config.dict.memoryInjectEnabled.meta.description, /Volatile/i)
+
+  // Eager path: absent, null and every non-true value stay off; only literal true enables.
+  assert.equal(resolveConfig({}).memoryInjectEnabled, false, 'default off')
+  assert.equal(resolveConfig({ memoryInjectEnabled: undefined }).memoryInjectEnabled, false, 'absent means default-off')
+  assert.equal(resolveConfig({ memoryInjectEnabled: null }).memoryInjectEnabled, false, 'null means default-off')
+  assert.equal(resolveConfig({ memoryInjectEnabled: false }).memoryInjectEnabled, false)
+  for (const loose of ['true', 'yes', 1, 0, {}, []]) {
+    assert.equal(resolveConfig({ memoryInjectEnabled: loose }).memoryInjectEnabled, false, `plain ${JSON.stringify(loose)} is not true`)
+  }
+  assert.equal(resolveConfig({ memoryInjectEnabled: true }).memoryInjectEnabled, true, 'explicit true enables')
+
+  // Live holder: re-read on each access, strict-true semantics.
+  let enabled = false
+  const live = resolveConfig({ memoryInjectEnabled: { get: () => enabled } })
+  assert.equal(live.memoryInjectEnabled, false, 'reads the live holder')
+  enabled = true
+  assert.equal(live.memoryInjectEnabled, true, 're-reads on each access')
+  enabled = false
+  assert.equal(live.memoryInjectEnabled, false, 'flips back live')
+  for (const loose of [undefined, null, 'yes', 1, 'true', {}, []]) {
+    enabled = loose
+    assert.equal(live.memoryInjectEnabled, false, `live ${String(loose)} is not true`)
+  }
+  enabled = true
+  assert.equal(live.memoryInjectEnabled, true)
+
+  // The switch is independent from auto-recall and the memory budget fields.
+  const independent = resolveConfig({ memoryInjectEnabled: false, autoMemoryRecallEnabled: true, autoMemoryRecallSlangEnabled: true })
+  assert.equal(independent.autoMemoryRecallEnabled, true)
+  assert.equal(independent.autoMemoryRecallSlangEnabled, true)
+  assert.equal(independent.memoryPromptMaxBytes, 8_192)
+  assert.equal(independent.memoryMaxBytes, 262_144)
+  assert.equal(Config.dict.memoryPromptMaxBytes.meta.default, 8_192)
 })
 
 test('buildTools returns every supervisor tool with valid raw definitions', () => {

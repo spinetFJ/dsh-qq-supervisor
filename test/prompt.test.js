@@ -29,13 +29,17 @@ const OPERATING_RULEBOOK = (() => {
     .join('\n')
 })()
 
-test('default operating and memory prompts are the Config defaults and render together', () => {
+test('default operating prompt renders; the memory section renders when memoryInjectEnabled is on', () => {
   const validated = Config({})
   assert.equal(validated.operatingPrompt.get(), DEFAULT_OPERATING_PROMPT)
   assert.equal(validated.memoryPrompt.get(), DEFAULT_MEMORY_PROMPT)
+  // Per-turn MEMORY.md injection is default-off; the template keeps its default text.
+  assert.equal(validated.memoryInjectEnabled.get(), false)
+  assert.equal(Config.dict.memoryInjectEnabled.meta.default, false)
+  assert.equal(Config.dict.memoryInjectEnabled.meta.volatile, true)
 
   const runtime = {
-    config: resolveConfig({ digestIntervalMs: 600_000 }),
+    config: resolveConfig({ digestIntervalMs: 600_000, memoryInjectEnabled: true }),
     sessionId: 'supervisor-1',
     memoryText: '- 用户喜欢猫\n',
   }
@@ -54,7 +58,7 @@ test('default operating and memory prompts are the Config defaults and render to
 test('operatingPrompt and memoryPrompt are live volatile fields', () => {
   const operating = volatile('规则 Alpha')
   const memory = volatile('BEGIN\n{{memory}}\nEND')
-  const config = resolveConfig({ operatingPrompt: operating, memoryPrompt: memory })
+  const config = resolveConfig({ operatingPrompt: operating, memoryPrompt: memory, memoryInjectEnabled: true })
   const runtime = { config, sessionId: 'supervisor-1', memoryText: '记忆 A' }
 
   let text = buildPromptText(runtime)
@@ -74,6 +78,150 @@ test('operatingPrompt and memoryPrompt are live volatile fields', () => {
   assert.ok(text.startsWith('规则 Beta'))
   assert.ok(!text.includes('只有尾部'))
   assert.ok(!text.includes('记忆 A'))
+})
+
+test('memory injection is default-off: no memory section, no template text, the rest of the prompt stays intact', () => {
+  // Default Config (no explicit switch) and an explicit false both stay off.
+  for (const config of [
+    resolveConfig({ digestIntervalMs: 600_000 }),
+    resolveConfig({ digestIntervalMs: 600_000, memoryInjectEnabled: false }),
+    resolveConfig({ digestIntervalMs: 600_000, memoryInjectEnabled: 'yes' }),
+    resolveConfig({ digestIntervalMs: 600_000, memoryInjectEnabled: 1 }),
+  ]) {
+    assert.equal(config.memoryInjectEnabled, false)
+    const text = buildPromptText({
+      config,
+      sessionId: 'supervisor-1',
+      memoryText: '- 用户喜欢猫\n',
+    })
+    assert.ok(text.startsWith(RENDERED_DEFAULT_OPERATING_PROMPT))
+    assert.match(text, /当前设置：群聊摘要间隔约 10 分钟；用 qq_chat send 发出消息后，下一轮约 30 秒后检查，未再发送则之后恢复 10 分钟；你的 DSH 会话 ID 是 supervisor-1。/)
+    assert.match(text, /发送风格硬闸当前关闭/)
+    assert.doesNotMatch(text, /## 长期记忆（MEMORY\.md 当前内容）/)
+    assert.ok(!text.includes('用户喜欢猫'), 'MEMORY.md text is not injected')
+    assert.ok(!text.includes('维护记忆：'), 'the template maintenance text is removed with the section')
+    assert.ok(!text.includes('{{memory}}'))
+    assert.ok(!text.includes('{{ownerQq}}'), 'ownerQq substitution still runs')
+    assert.ok(text.includes(`QQ ${OWNER_QQ}`), 'ownerQq is still substituted when the section is off')
+  }
+  // A custom template with its own surrounding text is also removed entirely.
+  const custom = resolveConfig({ memoryPrompt: 'BEGIN\n{{memory}}\nEND\n维护说明文字' })
+  const customText = buildPromptText({ config: custom, sessionId: 's', memoryText: '记忆 A' })
+  assert.ok(!customText.includes('BEGIN'))
+  assert.ok(!customText.includes('END'))
+  assert.ok(!customText.includes('维护说明文字'))
+  assert.ok(!customText.includes('记忆 A'))
+  assert.ok(customText.startsWith(RENDERED_DEFAULT_OPERATING_PROMPT))
+})
+
+test('memoryInjectEnabled is a live volatile switch: off -> on -> off flips the section without rebuilding config', () => {
+  const inject = volatile(false)
+  const config = resolveConfig({ memoryInjectEnabled: inject })
+  const runtime = { config, sessionId: 'supervisor-1', memoryText: '- 用户喜欢猫\n' }
+
+  let text = buildPromptText(runtime)
+  assert.equal(config.memoryInjectEnabled, false)
+  assert.ok(!text.includes('## 长期记忆（MEMORY.md 当前内容）'))
+  assert.ok(!text.includes('用户喜欢猫'))
+  assert.ok(!text.includes('维护记忆：'))
+
+  inject.set(true)
+  assert.equal(config.memoryInjectEnabled, true)
+  text = buildPromptText(runtime)
+  assert.match(text, /## 长期记忆（MEMORY\.md 当前内容）/)
+  assert.match(text, /- 用户喜欢猫/)
+  assert.match(text, /维护记忆：/)
+  assert.ok(text.startsWith(RENDERED_DEFAULT_OPERATING_PROMPT))
+
+  inject.set(false)
+  text = buildPromptText(runtime)
+  assert.ok(!text.includes('## 长期记忆（MEMORY.md 当前内容）'))
+  assert.ok(!text.includes('用户喜欢猫'))
+  assert.ok(!text.includes('维护记忆：'))
+
+  // Strict-true semantics: only a literal true turns the injection on.
+  for (const loose of [undefined, null, 'true', 1, 'yes', {}]) {
+    inject.set(loose)
+    assert.equal(config.memoryInjectEnabled, false, `${String(loose)} is not true`)
+    assert.ok(!buildPromptText(runtime).includes('用户喜欢猫'), `${String(loose)} keeps injection off`)
+  }
+  inject.set(true)
+  assert.ok(buildPromptText(runtime).includes('用户喜欢猫'), 'true turns injection back on')
+})
+
+test('memoryInjectEnabled and memoryPrompt combine: switch on + blank template still removes the section', () => {
+  const inject = volatile(false)
+  const memory = volatile('')
+  const config = resolveConfig({ memoryInjectEnabled: inject, memoryPrompt: memory })
+  const runtime = { config, sessionId: 's', memoryText: '记忆 A' }
+
+  // Switch off: nothing, regardless of the template.
+  memory.set('BEGIN {{memory}} END')
+  assert.ok(!buildPromptText(runtime).includes('BEGIN'))
+  assert.ok(!buildPromptText(runtime).includes('记忆 A'))
+  // Switch on with a non-empty template: rendered (without the token the memory is appended).
+  inject.set(true)
+  assert.ok(buildPromptText(runtime).endsWith('BEGIN 记忆 A END'), 'the {{memory}} token is replaced with the memory text')
+  // Switch on with a blank template: the empty template still removes the section.
+  memory.set('   ')
+  let text = buildPromptText(runtime)
+  assert.ok(text.startsWith(RENDERED_DEFAULT_OPERATING_PROMPT))
+  assert.ok(!text.includes('记忆 A'))
+  assert.ok(!text.includes('BEGIN'))
+  // Switch on, blank template with no token: nothing appended either.
+  memory.set('')
+  text = buildPromptText(runtime)
+  assert.ok(!text.includes('记忆 A'))
+  // Switch off again with a non-empty template: section disappears.
+  memory.set('BEGIN {{memory}} END')
+  inject.set(false)
+  assert.ok(!buildPromptText(runtime).includes('BEGIN'))
+})
+
+test('memoryInjectEnabled plus memoryPromptMaxBytes: the bounded block is applied only when the switch is on', () => {
+  const memoryText = Array.from({ length: 12 }, (_, index) => `- 长记忆条目 ${String(index + 1).padStart(2, '0')}：偏好与约定`).join('\n')
+  const fullBytes = Buffer.byteLength(memoryText.trim(), 'utf8')
+  assert.ok(fullBytes > 256, 'fixture must exceed the minimum byte cap')
+  const truncatedMarker = '已截断；用 qq_memory read 读取完整内容'
+
+  const offConfig = resolveConfig({ memoryPromptMaxBytes: 256 })
+  assert.equal(offConfig.memoryInjectEnabled, false)
+  const offText = buildPromptText({ config: offConfig, sessionId: 's', memoryText })
+  assert.doesNotMatch(offText, /## 长期记忆（MEMORY\.md 当前内容）/)
+  assert.ok(!offText.includes('长记忆条目'))
+
+  // On but the cap truncates the block.
+  const capped = resolveConfig({ memoryInjectEnabled: true, memoryPromptMaxBytes: 256 })
+  const cappedText = buildPromptText({ config: capped, sessionId: 's', memoryText })
+  assert.match(cappedText, /## 长期记忆（MEMORY\.md 当前内容）/)
+  assert.ok(cappedText.includes(truncatedMarker), 'over-cap memory is clipped with the read-full hint')
+  assert.ok(!cappedText.includes('长记忆条目 12'), 'content beyond the byte cap is cut')
+  assert.ok(cappedText.length <= offText.length + 256 + truncatedMarker.length + 8, 'the injected block stays bounded by the byte cap')
+
+  // A generous cap injects the whole memory text.
+  const whole = resolveConfig({ memoryInjectEnabled: true, memoryPromptMaxBytes: 262_144 })
+  const wholeText = buildPromptText({ config: whole, sessionId: 's', memoryText })
+  assert.ok(wholeText.includes('长记忆条目 12'))
+  assert.ok(wholeText.includes(memoryText.trim()), 'the whole memory text is injected')
+  assert.ok(!wholeText.includes(truncatedMarker))
+  assert.ok(wholeText.length > cappedText.length)
+})
+
+test('memoryInjectEnabled live cap: changing memoryPromptMaxBytes applies on the next model step', () => {
+  const inject = volatile(true)
+  const cap = volatile(256)
+  const config = resolveConfig({ memoryInjectEnabled: inject, memoryPromptMaxBytes: cap })
+  const memoryText = Array.from({ length: 60 }, (_, index) => `- 记忆条目 ${String(index + 1).padStart(2, '0')}：偏好与约定`).join('\n')
+  assert.ok(Buffer.byteLength(memoryText, 'utf8') > 1_500, 'fixture must exceed the 256-byte cap')
+  const truncatedMarker = '已截断；用 qq_memory read 读取完整内容'
+  const runtime = { config, sessionId: 's', memoryText }
+  assert.ok(buildPromptText(runtime).includes(truncatedMarker), 'small cap truncates the injected block')
+  cap.set(262_144)
+  const fullText = buildPromptText(runtime)
+  assert.ok(!fullText.includes(truncatedMarker), 'raising the cap injects the whole memory')
+  assert.ok(fullText.includes(memoryText.trim()))
+  inject.set(false)
+  assert.ok(!buildPromptText(runtime).includes('记忆条目 60'), 'switching the injection off drops the block again')
 })
 
 test('the prompt describes the default-off style gate, optional limits and renders live values', () => {
@@ -103,6 +251,7 @@ test('an empty operating prompt falls back to the built-in default; memory text 
   const config = resolveConfig({
     operatingPrompt: volatile('   '),
     memoryPrompt: volatile('X {{memory}} / {{memory}}'),
+    memoryInjectEnabled: true,
   })
   const memoryText = '价格 $& 和 $1 与 {{memory}}'
   const text = buildPromptText({ config, sessionId: 's', memoryText })

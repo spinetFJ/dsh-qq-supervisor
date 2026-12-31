@@ -35,6 +35,7 @@ export const DEFAULT_CONFIG = {
   personaWhaleMusumePrompt: presetTextById('whale-musume'),
   operatingPrompt: DEFAULT_OPERATING_PROMPT,
   memoryPrompt: DEFAULT_MEMORY_PROMPT,
+  memoryInjectEnabled: false,
   provider: '',
   model: '',
   digestIntervalMs: 300_000,
@@ -167,7 +168,9 @@ export const Config = z.object({
   operatingPrompt: z.string().default(DEFAULT_CONFIG.operatingPrompt).volatile()
     .description('Live supervisor operating prompt, rendered after the persona. Editable in the plugin settings; blank falls back to the built-in default.'),
   memoryPrompt: z.string().default(DEFAULT_CONFIG.memoryPrompt).volatile()
-    .description('Live memory-section template appended to the operating prompt. {{memory}} marks where MEMORY.md goes; blank disables the section.'),
+    .description('Live memory-section template appended to the operating prompt when memoryInjectEnabled is true. {{memory}} marks where MEMORY.md goes; blank disables the section.'),
+  memoryInjectEnabled: z.boolean().default(DEFAULT_CONFIG.memoryInjectEnabled).volatile()
+    .description('Inject the full MEMORY.md block into the operating prompt on every model step. Default false (off): MEMORY.md is not injected every turn; the supervisor relies on automatic recall plus manual qq_memory read/search. Set true to restore the previous behavior: the whole block bounded by memoryPromptMaxBytes is appended each turn through the memoryPrompt template. Only the system-prompt injection is gated: automatic memory recall, thought-side send recall and manual qq_memory read/search keep working either way. Volatile: toggling applies without reload.'),
   provider: z.string().default(DEFAULT_CONFIG.provider).volatile().description('Optional model provider for a freshly created or fork-migrated supervisor session. Existing supervisor sessions keep their current model across plugin reloads. Volatile: applies to future created/forked sessions without reload.'),
   model: z.string().default(DEFAULT_CONFIG.model).volatile().description('Optional model id for a freshly created or fork-migrated supervisor session. Existing supervisor sessions keep their current model across plugin reloads. Volatile: applies to future created/forked sessions without reload.'),
   digestIntervalMs: z.number().step(1).min(1_000).max(86_400_000).default(DEFAULT_CONFIG.digestIntervalMs).volatile()
@@ -405,6 +408,7 @@ export function resolveConfig(input) {
     styleGateEnabled: get('styleGateEnabled', defaults.styleGateEnabled) === true,
     styleMaxChars: Number(get('styleMaxChars', defaults.styleMaxChars)),
     styleMaxConsecutiveText: Number(get('styleMaxConsecutiveText', defaults.styleMaxConsecutiveText)),
+    memoryInjectEnabled: get('memoryInjectEnabled', defaults.memoryInjectEnabled) === true,
     memoryPromptMaxBytes: Number(get('memoryPromptMaxBytes', defaults.memoryPromptMaxBytes)),
     memoryMaxBytes: Number(get('memoryMaxBytes', defaults.memoryMaxBytes)),
     memoryEmbeddingModelDir: String(get('memoryEmbeddingModelDir', defaults.memoryEmbeddingModelDir) ?? '').trim() || defaults.memoryEmbeddingModelDir,
@@ -692,6 +696,7 @@ export function resolveConfig(input) {
   ]) liveBool(key)
   liveBool('apiEmbeddingEnabled', true)
   liveBool('jevEnabled', true)
+  liveBool('memoryInjectEnabled', true)
   liveBool('localEmbeddingEnabled')
   liveBool('mediaDownloadAmbient', true)
   liveTrimmedString('localDocsDir', true)

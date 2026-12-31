@@ -5,6 +5,7 @@ import {
   QQ_OPERATING_PROMPT_ORDER,
   QQ_PERSONA_PREFIX_ORDER,
 } from '../src/runtime.js'
+import { resolveConfig } from '../src/config.js'
 import { OPERATING_PROMPT_V1 } from '../src/operating-prompt-v1.js'
 import { makeExistingSupervisorRuntime, withTempDir } from './helpers/harness.js'
 
@@ -74,11 +75,12 @@ test('supervisor persona registers before DSH harness identity; operating and me
     prompt.sections.push(presetFallback, harnessIdentity)
 
     const memoryPrompt = volatile('记忆区\n{{memory}}')
+    const memoryInjectEnabled = volatile(true)
     const { runtime, agent } = await makeExistingSupervisorRuntime({
       dir,
       agentId,
       systemPrompt: prompt,
-      config: { memoryPrompt },
+      config: { memoryPrompt, memoryInjectEnabled },
     })
 
     try {
@@ -122,6 +124,20 @@ test('supervisor persona registers before DSH harness identity; operating and me
       assert.match(operatingText, /记忆区/)
       assert.match(operatingText, /只应在记忆开启时出现的秘密记忆/)
 
+      // Default-off switch: flipping the live holder removes the memory section
+      // from the already-registered system-prompt section without re-attaching.
+      const hasInMemoryBlock = text => text.includes('记忆区') || text.includes('只应在记忆开启时出现的秘密记忆')
+      assert.equal(runtime.config.memoryInjectEnabled, true)
+      memoryInjectEnabled.set(false)
+      const offText = operating.text()
+      assert.match(offText, /每轮核心：QQ、权限与路由/)
+      assert.ok(!hasInMemoryBlock(offText), 'section text is read live: switch off removes the memory block')
+      memoryInjectEnabled.set(true)
+      assert.ok(hasInMemoryBlock(operating.text()), 'switch on restores the memory block')
+      memoryInjectEnabled.set(false)
+      assert.ok(!hasInMemoryBlock(operating.text()), 'switch off again removes it')
+      memoryInjectEnabled.set(true)
+
       memoryPrompt.set('')
       operatingText = operating.text()
       assert.match(operatingText, /每轮核心：QQ、权限与路由/)
@@ -129,6 +145,15 @@ test('supervisor persona registers before DSH harness identity; operating and me
       assert.ok(!operatingText.includes('只应在记忆开启时出现的秘密记忆'))
       assert.ok(operatingText.length < 4000, 'the assembled operating section is now the concise core, not the old long tail')
       assert.ok(operatingText.length < OPERATING_PROMPT_V1.length / 2)
+
+      // The runtime constructor keeps the live holder on resolved config for
+      // volatile fields; assert that normalization once outside the harness.
+      const resolved = resolveConfig({ memoryPrompt, memoryInjectEnabled })
+      assert.equal(resolved.memoryInjectEnabled, true)
+      memoryInjectEnabled.set(false)
+      assert.equal(resolved.memoryInjectEnabled, false)
+      memoryInjectEnabled.set(true)
+      assert.equal(resolved.memoryInjectEnabled, true)
     } finally {
       await runtime.stop()
     }

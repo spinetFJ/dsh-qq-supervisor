@@ -637,6 +637,66 @@ test('planTabOps keeps the API embedding secret write-only and validates its oth
   assert.deepEqual(realm(planTabOps(media.fields, { apiEmbeddingEnabled: false }, base, all, true).ops), [])
 })
 
+test('memoryInjectEnabled registers on the prompts tab as a default-off switch with zh/en copy', () => {
+  const exports = loadExports()
+  let dictionary
+  const ctx = {
+    effect(run) { return run() },
+    locale: {
+      bind: () => key => key,
+      register(namespace, values) { dictionary = values; return () => {} },
+    },
+    configForms: { get() { return {} } },
+    slots: { inject(_name, register) { return register() }, register() { return () => {} } },
+  }
+  exports.apply(ctx)
+  const { FIELDS, TAB_DEFS, planTabOps } = exports.__test
+  assert.deepEqual(realm(FIELDS.memoryInjectEnabled), { type: 'boolean', def: false })
+  // Exactly one owning tab: the prompts save group, never a second tab.
+  const owners = TAB_DEFS.filter(def => def.fields.includes('memoryInjectEnabled'))
+  assert.equal(owners.length, 1, 'exactly one tab owns memoryInjectEnabled')
+  assert.equal(owners[0].id, 'prompts', 'memoryInjectEnabled belongs to the prompts tab')
+  assert.ok(owners[0].fields.includes('memoryPrompt'), 'the prompts tab still owns the template beside it')
+  assert.ok(owners[0].fields.includes('memoryPromptMaxBytes'), 'the prompts tab still owns the byte cap')
+  // zh/en dictionary keys stay in lockstep and carry the documented copy.
+  for (const key of ['field_memoryInjectEnabled', 'hint_memoryInjectEnabled']) {
+    assert.equal(typeof dictionary.zh[key], 'string', `zh ${key}`)
+    assert.equal(typeof dictionary.en[key], 'string', `en ${key}`)
+    assert.ok(dictionary.zh[key].length > 0, `zh ${key} non-empty`)
+    assert.ok(dictionary.en[key].length > 0, `en ${key} non-empty`)
+  }
+  for (const text of [dictionary.zh.hint_memoryInjectEnabled, dictionary.en.hint_memoryInjectEnabled]) {
+    assert.match(text, /默认关闭|Off by default|off by default/)
+    assert.match(text, /autoMemoryRecall|自动召回|automatic recall/)
+    assert.match(text, /read\/search/)
+    assert.match(text, /memoryPromptMaxBytes/)
+    assert.match(text, /新版本起|new version/, 'migration note names the new version without pinning a version number')
+    assert.match(text, /重载|reload/)
+    assert.doesNotMatch(text, /v0\.\d+\.\d+/, 'no hard-coded version number in the hint')
+  }
+  // A default-off switch writes only when the boolean actually changes.
+  const prompts = TAB_DEFS.find(def => def.id === 'prompts')
+  const all = new Set(TAB_DEFS.flatMap(def => def.fields))
+  assert.deepEqual(realm(planTabOps(prompts.fields, { memoryInjectEnabled: true }, {}, all, true).ops), [
+    { op: 'set', path: ['memoryInjectEnabled'], value: true },
+  ])
+  assert.deepEqual(realm(planTabOps(prompts.fields, { memoryInjectEnabled: false }, {}, all, true).ops), [])
+  assert.deepEqual(realm(planTabOps(prompts.fields, { memoryInjectEnabled: true }, { memoryInjectEnabled: true }, all, true).ops), [])
+  assert.deepEqual(realm(planTabOps(prompts.fields, { memoryInjectEnabled: false }, { memoryInjectEnabled: true }, all, true).ops), [
+    { op: 'set', path: ['memoryInjectEnabled'], value: false },
+  ])
+  assert.deepEqual(realm(planTabOps(prompts.fields, { memoryInjectEnabled: 'yes' }, {}, all, true).ops), [], 'non-boolean draft is not written as true')
+  assert.deepEqual(realm(planTabOps(prompts.fields, { memoryInjectEnabled: true }, {}, all, false).ops), [], 'read-only document writes nothing')
+  assert.deepEqual(realm(planTabOps(prompts.fields, { memoryInjectEnabled: true }, {}, new Set([...all].filter(name => name !== 'memoryInjectEnabled')), true).ops), [], 'non-live field writes nothing')
+  // Switching the boolean and editing the template ride one save without touching unrelated fields.
+  const combined = planTabOps(prompts.fields, { memoryInjectEnabled: true, memoryPrompt: 'A {{memory}}' }, { memoryPrompt: 'B {{memory}}' }, all, true)
+  assert.equal(combined.invalid, false)
+  assert.deepEqual(realm(combined.ops), [
+    { op: 'set', path: ['memoryInjectEnabled'], value: true },
+    { op: 'set', path: ['memoryPrompt'], value: 'A {{memory}}' },
+  ])
+})
+
 test('jev decision wake fields register on the behavior tab with a marked secret key', () => {
   const { FIELDS, TAB_DEFS, isSecretField, secretFieldSet, parseNumericDraft } = loadExports().__test
   const names = ['jevEnabled', 'jevBaseUrl', 'jevModel', 'jevKey', 'jevTimeoutMs', 'jevScoreThreshold']

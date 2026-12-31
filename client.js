@@ -113,6 +113,7 @@ window.__ModuleLoader__.load({
       styleMaxChars: { type: 'number', def: 40, min: 20, max: 200, integer: true },
       styleMaxConsecutiveText: { type: 'number', def: 3, min: 1, max: 10, integer: true },
       // Prompts & memory budgets
+      memoryInjectEnabled: { type: 'boolean', def: false },
       memoryMaxBytes: { type: 'number', def: 262144, min: 1024, max: 4194304, integer: true },
       personaPromptMaxBytes: { type: 'number', def: 8192, min: 256, max: 262144, integer: true },
       personaMaxBytes: { type: 'number', def: 65536, min: 1024, max: 4194304, integer: true },
@@ -189,7 +190,7 @@ window.__ModuleLoader__.load({
         id: 'persona',
         fields: ['personaPreset', 'personaPrompt', 'personaDefaultPrompt', 'personaWhaleTsunderePrompt', 'personaWhaleLivePrompt', 'personaWhaleMusumePrompt'],
       },
-      { id: 'prompts', fields: ['operatingPrompt', 'memoryPrompt', 'memoryMaxBytes', 'personaPromptMaxBytes', 'personaMaxBytes', 'memoryPromptMaxBytes'] },
+      { id: 'prompts', fields: ['operatingPrompt', 'memoryInjectEnabled', 'memoryPrompt', 'memoryMaxBytes', 'personaPromptMaxBytes', 'personaMaxBytes', 'memoryPromptMaxBytes'] },
       {
         id: 'behavior',
         fields: ['digestIntervalMs', 'digestAfterSendIntervalMs', 'digestMaxBytes', 'pokeDebounceMs', 'maxMessageChars',
@@ -442,6 +443,7 @@ window.__ModuleLoader__.load({
       field_personaPromptMaxBytes: '人格注入提示词上限（字节）',
       field_personaMaxBytes: '人格编辑大小上限（字节）',
       field_memoryPromptMaxBytes: '记忆注入提示词上限（字节）',
+      field_memoryInjectEnabled: '每轮全量注入 MEMORY.md',
       field_allowUsers: '用户白名单',
       field_allowGroups: '群白名单',
       field_denyUsers: '用户黑名单',
@@ -519,6 +521,7 @@ window.__ModuleLoader__.load({
       hint_personaPromptMaxBytes: '渲染进系统提示的人格前缀字节上限。默认 8192。',
       hint_personaMaxBytes: 'qq_persona 编辑与镜像文件接受的人格字节上限。默认 65536。',
       hint_memoryPromptMaxBytes: 'MEMORY.md 注入系统提示的字节上限。默认 8192。',
+      hint_memoryInjectEnabled: '默认关闭：不把整份 MEMORY.md 塞进系统提示，靠每轮自动召回（autoMemoryRecall*）按需取记忆片段；手动 qq_memory read/search 和发送前思考侧召回不受影响。开启后恢复旧行为：每轮把受 memoryPromptMaxBytes 限制的 MEMORY.md 全量区块按上方记忆模板追加到操作提示词末尾（模板留空仍不渲染）。保存后即时生效，无需重载。新版本起默认关闭。',
       hint_allowUsers: '非空时只有这些 QQ 号能触达总控。',
       hint_allowGroups: '非空时只有这些群的消息能触达总控。',
       hint_denyUsers: '这些 QQ 号始终被忽略，优先于白名单。',
@@ -796,6 +799,7 @@ window.__ModuleLoader__.load({
       field_personaPromptMaxBytes: 'Injected persona limit (bytes)',
       field_personaMaxBytes: 'Persona edit size limit (bytes)',
       field_memoryPromptMaxBytes: 'Injected memory limit (bytes)',
+      field_memoryInjectEnabled: 'Inject full MEMORY.md every turn',
       field_allowUsers: 'User allowlist',
       field_allowGroups: 'Group allowlist',
       field_denyUsers: 'User denylist',
@@ -873,6 +877,7 @@ window.__ModuleLoader__.load({
       hint_personaPromptMaxBytes: 'Byte cap of the persona prefix rendered into the system prompt. Default 8192.',
       hint_personaMaxBytes: 'Byte cap accepted by qq_persona edits and the mirror file. Default 65536.',
       hint_memoryPromptMaxBytes: 'Byte cap of MEMORY.md included in the system prompt. Default 8192.',
+      hint_memoryInjectEnabled: 'Off by default: the whole MEMORY.md is not injected into the system prompt; memory comes from automatic recall (autoMemoryRecall*) on demand, and manual qq_memory read/search plus thought-side send recall are unaffected. On restores the previous behavior: each turn appends the whole MEMORY.md block (bounded by memoryPromptMaxBytes) through the memory template above; a blank template still renders nothing. Applies immediately on save, no reload. Off by default since the new version.',
       hint_allowUsers: 'When non-empty, only these QQ user ids reach the supervisor.',
       hint_allowGroups: 'When non-empty, only these groups reach the supervisor.',
       hint_denyUsers: 'These QQ user ids are always ignored; wins over the allowlist.',
@@ -2490,7 +2495,11 @@ window.__ModuleLoader__.load({
         h('p', { style: styles.note }, t('mirrorNote')))
     }
 
-    /** Prompts & memory tab: the two templates plus byte budgets. */
+    /**
+     * Prompts & memory tab: the two templates, the per-turn memory-injection
+     * switch (default off) and byte budgets. The switch sits directly under
+     * the memory template it gates.
+     */
     function PromptsTab(props) {
       const { ctx } = props
       const t = ctx.t
@@ -2526,6 +2535,7 @@ window.__ModuleLoader__.load({
       return h('div', { style: styles.section },
         template('operatingPrompt', 'operatingSection', 'operatingHint', styles.textareaTall, 'operatingEmpty'),
         template('memoryPrompt', 'memorySection', 'memoryHint', styles.textareaShort, null),
+        h(SwitchGroup, { names: ['memoryInjectEnabled'], ctx }),
         h('h3', { style: styles.sectionHeading }, t('promptsBudgetGroup')),
         h(FieldGrid, { names: ['memoryMaxBytes', 'memoryPromptMaxBytes', 'personaPromptMaxBytes', 'personaMaxBytes'], ctx }))
     }
