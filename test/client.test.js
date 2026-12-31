@@ -338,6 +338,46 @@ test('savedBoolean mirrors resolveConfig live getters', () => {
   assert.equal(savedBoolean('apiEmbeddingEnabled', undefined), false)
   assert.equal(savedBoolean('apiEmbeddingEnabled', true), true)
   assert.equal(savedBoolean('apiEmbeddingEnabled', false), false)
+  assert.equal(savedBoolean('localEmbeddingEnabled', undefined), true)
+  assert.equal(savedBoolean('localEmbeddingEnabled', true), true)
+  assert.equal(savedBoolean('localEmbeddingEnabled', false), false)
+})
+
+test('local embedding switch registers on the media tab as a default-on boolean', () => {
+  const { FIELDS, TAB_DEFS, isSecretField } = loadExports().__test
+  const exports = loadExports()
+  let dictionary
+  const ctx = {
+    effect(run) { return run() },
+    locale: {
+      bind: () => key => key,
+      register(namespace, values) { dictionary = values; return () => {} },
+    },
+    configForms: { get() { return {} } },
+    slots: { inject(_name, register) { return register() }, register() { return () => {} } },
+  }
+  exports.apply(ctx)
+  assert.ok(FIELDS.localEmbeddingEnabled, 'FIELDS.localEmbeddingEnabled exists')
+  assert.deepEqual(realm(FIELDS.localEmbeddingEnabled), { type: 'boolean', def: true })
+  assert.equal(isSecretField('localEmbeddingEnabled'), false, 'local switch is not a secret field')
+  const media = TAB_DEFS.find(def => def.id === 'media')
+  assert.ok(media.fields.includes('localEmbeddingEnabled'), 'localEmbeddingEnabled in media tab')
+  for (const def of TAB_DEFS) {
+    if (def.id === 'media') continue
+    assert.ok(!def.fields.includes('localEmbeddingEnabled'), 'localEmbeddingEnabled only in media')
+  }
+  // No other tab save group duplicates it.
+  const owners = TAB_DEFS.filter(def => def.fields.includes('localEmbeddingEnabled'))
+  assert.equal(owners.length, 1, 'exactly one tab owns localEmbeddingEnabled')
+  // zh/en dictionary keys stay in lockstep for the new field/hint.
+  assert.equal(typeof dictionary.zh.field_localEmbeddingEnabled, 'string')
+  assert.equal(typeof dictionary.en.field_localEmbeddingEnabled, 'string')
+  assert.equal(typeof dictionary.zh.hint_localEmbeddingEnabled, 'string')
+  assert.equal(typeof dictionary.en.hint_localEmbeddingEnabled, 'string')
+  assert.ok(dictionary.zh.field_localEmbeddingEnabled.length > 0)
+  assert.ok(dictionary.en.field_localEmbeddingEnabled.length > 0)
+  assert.ok(dictionary.zh.field_localEmbeddingEnabled.includes('本地'))
+  assert.ok(dictionary.en.field_localEmbeddingEnabled.toLowerCase().includes('local embedding'))
 })
 
 test('API embedding fields register on the media tab with a marked secret key', () => {

@@ -723,14 +723,15 @@ export class QQSupervisorRuntime {
 
   /**
    * Provider-selection fingerprint used by syncVolatileConfig: changes when
-   * the API switch, format, base URL, model, requested dimensions or the
-   * local model directory change. The API key is deliberately NOT part of it:
+   * the local/API switches, format, base URL, model, requested dimensions or
+   * the local model directory change. The API key is deliberately NOT part of it:
    * replacing a key does not change vector space, so it must not rebuild
    * indexes; the next lazily built embedder picks up the new key.
    */
   #embeddingProviderFingerprint() {
     const config = this.config
     return JSON.stringify({
+      localEnabled: config.localEmbeddingEnabled !== false,
       enabled: config.apiEmbeddingEnabled === true,
       format: config.apiEmbeddingFormat === 'dashscope' ? 'dashscope' : 'openai',
       baseUrl: String(config.apiEmbeddingBaseUrl ?? '').trim(),

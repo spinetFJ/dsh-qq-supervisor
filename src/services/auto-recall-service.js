@@ -71,6 +71,8 @@ export class AutoRecallService {
 
   async #runAutoMemoryRecall(queries, settings) {
     const store = await this.rt.getMemorySearchStore()
+    // Embeddings disabled (local off + API unavailable): skip silently.
+    if (store === undefined) return { disabled: true, hits: [], rawTop: [], rebuilt: false, chunks: undefined, queryCount: queries.length }
     const all = []
     let rebuilt = false
     let chunks
@@ -203,6 +205,15 @@ export class AutoRecallService {
       }
       if (outcome.error !== undefined) throw outcome.error
       const result = outcome.value
+      if (result.disabled === true) {
+        this.rt.lastAutoMemoryRecall = {
+          ...base,
+          outcome: 'disabled',
+          queries: queries.length,
+          durationMs: Date.now() - startedAt,
+        }
+        return undefined
+      }
       const topForStatus = (result.hits.length > 0 ? result.hits : result.rawTop).slice(0, 3).map(hit => ({
         title: hit.title,
         source: hit.source,
@@ -524,6 +535,17 @@ export class AutoRecallService {
     let timer
     try {
       const gallery = this.rt.getMemeGallery()
+      // Embeddings disabled (local off + API unavailable): skip silently.
+      if (gallery === undefined) {
+        this.rt.lastAutoMemeRecall = {
+          ...base,
+          outcome: 'disabled',
+          chatKey,
+          queries: queryCount,
+          durationMs: Date.now() - startedAt,
+        }
+        return undefined
+      }
       const attempt = (async () => {
         const hits = []
         for (const imagePath of imagePaths) {

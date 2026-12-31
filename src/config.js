@@ -55,6 +55,7 @@ export const DEFAULT_CONFIG = {
   memoryPromptMaxBytes: 8_192,
   memoryMaxBytes: 262_144,
   memoryEmbeddingModelDir: 'E:/models/qq-memory-embedding',
+  localEmbeddingEnabled: true,
   apiEmbeddingEnabled: false,
   apiEmbeddingFormat: 'openai',
   apiEmbeddingBaseUrl: '',
@@ -199,8 +200,10 @@ export const Config = z.object({
     .description('Maximum size in bytes of MEMORY.md accepted by memory tools and workspace edits. Volatile: settings changes apply without reload. This does not control the system-prompt memory section (memoryPromptMaxBytes/memoryPrompt) or automatic recall budgets.'),
   memoryEmbeddingModelDir: z.string().default(DEFAULT_CONFIG.memoryEmbeddingModelDir).volatile()
     .description('Local directory of the quantized ONNX embedding model shared by qq_memory semantic search and the chat-archive semantic index. Must already exist with config.json, tokenizer.json and onnx/model_quantized.onnx; nothing is downloaded at runtime and no cloud embedding is used. Relative paths resolve inside the supervisor workspace. The Transformers.js cache is placed at <parent>/cache/huggingface/transformers. Volatile: applies without reload.'),
+  localEmbeddingEnabled: z.boolean().default(DEFAULT_CONFIG.localEmbeddingEnabled).volatile()
+    .description('Master switch for the local embedding models (the BGE text tower and the local Qwen multimodal worker). Default true. When false, no local embedding model is loaded or used: memory/history semantic indexing and recall, send-recall and sticker/meme semantic search fall back to the remote embedding API when apiEmbeddingEnabled is fully configured, and otherwise are disabled (qq_memory search returns an explicit disabled error, automatic recall and send-recall skip silently, sticker/meme search return empty). When both localEmbeddingEnabled and apiEmbeddingEnabled are off, semantic search and recall are disabled entirely. Volatile: switching rebuilds the derived indexes without reload.'),
   apiEmbeddingEnabled: z.boolean().default(DEFAULT_CONFIG.apiEmbeddingEnabled).volatile()
-    .description('Use a remote embedding API (OpenAI-compatible or DashScope) instead of local models for memory search, history semantics, send-recall and sticker/meme vectors. Requires format, baseUrl, model and key; incomplete configuration fails open to the local models. Volatile: switching rebuilds the derived indexes without reload.'),
+    .description('Use a remote embedding API (OpenAI-compatible or DashScope) instead of local models for memory search, history semantics, send-recall and sticker/meme vectors. Requires format, baseUrl, model and key; incomplete configuration fails open to the local models when localEmbeddingEnabled is true, or disables semantic search/recall when localEmbeddingEnabled is false. Volatile: switching rebuilds the derived indexes without reload.'),
   apiEmbeddingFormat: z.union(['openai', 'dashscope']).default(DEFAULT_CONFIG.apiEmbeddingFormat).volatile()
     .description('Remote embedding wire format: "openai" (POST <baseUrl>/embeddings, OpenAI-compatible) or "dashscope" (DashScope multimodal text/image embedding). Volatile: applies without reload.'),
   apiEmbeddingBaseUrl: z.string().default(DEFAULT_CONFIG.apiEmbeddingBaseUrl).volatile()
@@ -387,6 +390,7 @@ export function resolveConfig(input) {
     memoryPromptMaxBytes: Number(get('memoryPromptMaxBytes', defaults.memoryPromptMaxBytes)),
     memoryMaxBytes: Number(get('memoryMaxBytes', defaults.memoryMaxBytes)),
     memoryEmbeddingModelDir: String(get('memoryEmbeddingModelDir', defaults.memoryEmbeddingModelDir) ?? '').trim() || defaults.memoryEmbeddingModelDir,
+    localEmbeddingEnabled: get('localEmbeddingEnabled', defaults.localEmbeddingEnabled) !== false,
     apiEmbeddingEnabled: get('apiEmbeddingEnabled', defaults.apiEmbeddingEnabled) === true,
     apiEmbeddingFormat: get('apiEmbeddingFormat', defaults.apiEmbeddingFormat) === 'dashscope' ? 'dashscope' : 'openai',
     apiEmbeddingBaseUrl: String(get('apiEmbeddingBaseUrl', defaults.apiEmbeddingBaseUrl) ?? '').trim(),
@@ -661,6 +665,7 @@ export function resolveConfig(input) {
     'sessionCompletionNotify',
   ]) liveBool(key)
   liveBool('apiEmbeddingEnabled', true)
+  liveBool('localEmbeddingEnabled')
   liveBool('mediaDownloadAmbient', true)
   liveTrimmedString('localDocsDir', true)
   liveTrimmedString('slangFile')

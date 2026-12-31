@@ -289,7 +289,7 @@ test('extended numeric settings are volatile clamped fields with live holders', 
 
 test('extended boolean settings are volatile with their documented semantics', () => {
   const validated = Config({})
-  for (const key of [...VOLATILE_BOOL_FIELDS, 'mediaDownloadAmbient', 'apiEmbeddingEnabled']) {
+  for (const key of [...VOLATILE_BOOL_FIELDS, 'mediaDownloadAmbient', 'apiEmbeddingEnabled', 'localEmbeddingEnabled']) {
     assert.equal(Config.dict[key].meta.volatile, true, `${key} is volatile`)
     assert.equal(typeof validated[key].get, 'function', `${key} validates to a holder`)
     const strictTrue = key === 'mediaDownloadAmbient' || key === 'apiEmbeddingEnabled'
@@ -480,6 +480,35 @@ test('API embedding settings are volatile, secret-marked and read live', () => {
   assert.equal(liveAll.apiEmbeddingBatchSize, 1, 'batch size clamps low')
   batchSize = 99_999
   assert.equal(liveAll.apiEmbeddingBatchSize, 2_048, 'batch size clamps high')
+})
+
+test('local embedding switch is a volatile default-on boolean read live', () => {
+  const validated = Config({})
+  assert.equal(Config.dict.localEmbeddingEnabled.meta.volatile, true, 'localEmbeddingEnabled is volatile')
+  assert.equal(Config.dict.localEmbeddingEnabled.meta.default, true, 'local models stay on by default')
+  assert.equal(typeof validated.localEmbeddingEnabled.get, 'function', 'validates to a live holder')
+  assert.equal(resolveConfig({}).localEmbeddingEnabled, true, 'default on')
+  assert.equal(resolveConfig({ localEmbeddingEnabled: undefined }).localEmbeddingEnabled, true, 'absent means default-on')
+  assert.equal(resolveConfig({ localEmbeddingEnabled: 'yes' }).localEmbeddingEnabled, true, 'only an explicit false turns it off')
+  assert.equal(resolveConfig({ localEmbeddingEnabled: false }).localEmbeddingEnabled, false, 'explicit false is honoured')
+
+  let enabled = false
+  const live = resolveConfig({ localEmbeddingEnabled: { get: () => enabled } })
+  assert.equal(live.localEmbeddingEnabled, false, 'reads the live holder')
+  enabled = true
+  assert.equal(live.localEmbeddingEnabled, true, 're-reads on each access')
+  enabled = undefined
+  assert.equal(live.localEmbeddingEnabled, true, 'undefined means default-on (only explicit false disables)')
+  enabled = 0
+  assert.equal(live.localEmbeddingEnabled, true, 'non-false falsy value is not an explicit off')
+
+  // The two switches are independent: local off does not enable/disable the API one.
+  const both = resolveConfig({
+    localEmbeddingEnabled: { get: () => false },
+    apiEmbeddingEnabled: { get: () => false },
+  })
+  assert.equal(both.localEmbeddingEnabled, false)
+  assert.equal(both.apiEmbeddingEnabled, false)
 })
 
 test('buildTools returns every supervisor tool with valid raw definitions', () => {

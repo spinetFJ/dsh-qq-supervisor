@@ -226,6 +226,9 @@ export class SendRecallService {
     let timedOut = false
     try {
       const store = await this.getMemorySearchStore()
+      // Embeddings disabled (local off + API unavailable): skip silently, the
+      // original model stream continues unchanged.
+      if (store === undefined) return undefined
       const attempt = (async () => {
         try {
           if (usingReasoning) {

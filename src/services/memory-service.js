@@ -128,6 +128,9 @@ export class MemoryService {
   }
 
   async getMemorySearchStore() {
+    // Provider 'none' (local off + API unavailable): no embedder, no index.
+    const selected = await this.rt.resolveTextEmbedder()
+    if (selected.provider === 'none') return undefined
     const modelDir = this.#memoryEmbeddingModelDir()
     const indexDir = path.dirname(this.rt.config.historyFile)
     const memoryIndexFile = path.join(indexDir, 'memory-semantic-index.json')
@@ -136,7 +139,6 @@ export class MemoryService {
       ? (path.isAbsolute(configuredSlang) ? path.normalize(configuredSlang) : path.resolve(this.rt.workspaceRoot, configuredSlang))
       : undefined
     const slangIndexFile = path.join(indexDir, 'slang-semantic-index.json')
-    const selected = await this.rt.resolveTextEmbedder()
     const key = JSON.stringify({ memoryPath: this.rt.memoryPath, indexDir, modelDir, slangPath: slangPath ?? '', provider: selected.provider, providerKey: selected.key })
     if (this.rt.memorySearchStore === undefined || this.rt.memorySearchStoreKey !== key) {
       this.rt.memorySearchStore = new MultiSourceMemorySearch({
@@ -157,9 +159,10 @@ export class MemoryService {
 
   async getHistorySemanticIndex() {
     if (this.rt.config.historySemanticEnabled === false || this.rt.historyStore === undefined) return undefined
+    const selected = await this.rt.resolveTextEmbedder()
+    if (selected.provider === 'none') return undefined
     const modelDir = this.#memoryEmbeddingModelDir()
     const indexFile = this.#historySemanticIndexFile()
-    const selected = await this.rt.resolveTextEmbedder()
     const key = JSON.stringify({ historyFile: this.rt.historyStore.file, indexFile, modelDir, provider: selected.provider, providerKey: selected.key })
     if (this.rt.historySemanticIndex === undefined || this.rt.historySemanticIndexKey !== key) {
       this.rt.historySemanticIndex = new HistorySemanticIndex({
@@ -201,12 +204,23 @@ export class MemoryService {
    * @param {{ query?: string, topK?: number, minSimilarity?: number, mode?: string }} input
    */
   async memorySearch(input = {}) {
-    const result = await (await this.getMemorySearchStore()).search(input)
+    const store = await this.getMemorySearchStore()
+    if (store === undefined) throw new Error('semantic search is disabled: both local and API embedding are disabled (localEmbeddingEnabled=false and apiEmbeddingEnabled unavailable)')
+    const result = await store.search(input)
     return { ok: true, action: 'search', ...result }
   }
 
   async memorySearchStatus() {
-    const result = await (await this.getMemorySearchStore()).status()
+    const store = await this.getMemorySearchStore()
+    const result = store === undefined
+      ? {
+          indexed: false,
+          disabled: true,
+          reason: 'embedding-disabled',
+          model: { provider: 'none', id: 'none', dir: '', dtype: 'none', available: false, missing: [] },
+          sources: {},
+        }
+      : await store.status()
     const autoRecall = this.rt.autoMemoryRecallSettings()
     return {
       ok: true,
@@ -231,7 +245,9 @@ export class MemoryService {
   }
 
   async memoryReindex(input = {}) {
-    const result = await (await this.getMemorySearchStore()).reindex(input)
+    const store = await this.getMemorySearchStore()
+    if (store === undefined) throw new Error('semantic search is disabled: both local and API embedding are disabled (localEmbeddingEnabled=false and apiEmbeddingEnabled unavailable)')
+    const result = await store.reindex(input)
     return { ok: true, action: 'reindex', ...result }
   }
 

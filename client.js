@@ -157,6 +157,8 @@ window.__ModuleLoader__.load({
       stickerEmbeddingModelDir: { type: 'text', def: 'E:/models/qq-sticker-qwen3vl' },
       stickerEmbeddingPython: { type: 'text', def: 'E:/models/qq-sticker-vl/venv/Scripts/python.exe' },
       stickerEmbeddingIndexFile: { type: 'text', def: 'E:/models/qq-sticker-vl/sticker-index.json' },
+      // Local embedding models (BGE text tower + local Qwen multimodal worker)
+      localEmbeddingEnabled: { type: 'boolean', def: true },
       // API embedding (cloud vectors) — offline local models when disabled
       apiEmbeddingEnabled: { type: 'boolean', def: false },
       apiEmbeddingFormat: { type: 'text', def: 'openai', options: ['openai', 'dashscope'] },
@@ -202,6 +204,7 @@ window.__ModuleLoader__.load({
         fields: ['mediaDownload', 'mediaDownloadAmbient', 'mediaMaxBytes', 'mediaTimeoutMs', 'stickerDir', 'stickerMaxBytes', 'stickerMaxCount',
           'memeGalleryCaptureAmbient', 'localDocsDir', 'localDocsFiles', 'slangFile',
           'memoryEmbeddingModelDir', 'stickerEmbeddingModelDir', 'stickerEmbeddingPython', 'stickerEmbeddingIndexFile',
+          'localEmbeddingEnabled',
           'apiEmbeddingEnabled', 'apiEmbeddingFormat', 'apiEmbeddingBaseUrl', 'apiEmbeddingModel', 'apiEmbeddingKey',
           'apiEmbeddingDimensions', 'apiEmbeddingTimeoutMs', 'apiEmbeddingBatchSize'],
       },
@@ -463,6 +466,7 @@ window.__ModuleLoader__.load({
       field_stickerEmbeddingPython: 'VL worker Python 路径',
       field_stickerEmbeddingIndexFile: '表情包向量索引文件',
       field_memeGalleryDir: '梗图库目录（只读）',
+      field_localEmbeddingEnabled: '本地 embedding 模型',
       field_apiEmbeddingEnabled: '启用 API embedding（云端向量）',
       field_apiEmbeddingFormat: 'API 格式',
       field_apiEmbeddingBaseUrl: 'API 地址（Base URL / 端点）',
@@ -533,6 +537,7 @@ window.__ModuleLoader__.load({
       hint_stickerEmbeddingPython: 'VL worker 的 Python/venv 解释器路径；不可用时表情包增删发不受影响。',
       hint_stickerEmbeddingIndexFile: '表情包向量 JSON 缓存；缺失会在下次搜索时重建。',
       hint_memeGalleryDir: '梗图库根目录（images/ + gallery.json + 向量索引）。在 cordis.patch.yml 修改，重载生效。',
+      hint_localEmbeddingEnabled: '本地 embedding 模型总开关（默认开启）。关闭后不加载本地模型：BGE 文本塔与本地 Qwen 多模态 worker 都不再加载/使用；与云端开关同时关闭时，语义检索与自动召回整体禁用（qq_memory search 返回禁用提示，自动召回与发送前召回静默跳过，表情包/梗图搜索为空）。',
       hint_apiEmbeddingEnabled: '总开关：关闭 = 使用本地模型（当前默认）；开启 = 记忆、群梗、聊天归档与表情包原文改发往云端 embedding endpoint，本地模型 worker 不再预热。',
       hint_apiEmbeddingFormat: 'openai：OpenAI 兼容的 /embeddings 接口（baseUrl 填 …/v1 或 …/compatible-mode/v1）。dashscope：DashScope 多模态 embedding 接口（baseUrl 填完整 multimodal-embedding 端点）。',
       hint_apiEmbeddingBaseUrl: 'openai 格式填 …/v1 或 …/compatible-mode/v1（请求会拼成 <baseUrl>/embeddings）；dashscope 格式填完整 multimodal-embedding 端点。',
@@ -797,6 +802,7 @@ window.__ModuleLoader__.load({
       field_stickerEmbeddingPython: 'VL worker Python path',
       field_stickerEmbeddingIndexFile: 'Sticker vector index file',
       field_memeGalleryDir: 'Meme gallery dir (read-only)',
+      field_localEmbeddingEnabled: 'Local embedding models',
       field_apiEmbeddingEnabled: 'Enable API embedding (cloud vectors)',
       field_apiEmbeddingFormat: 'API format',
       field_apiEmbeddingBaseUrl: 'Endpoint (base URL / full URL)',
@@ -867,6 +873,7 @@ window.__ModuleLoader__.load({
       hint_stickerEmbeddingPython: 'Python/venv interpreter for the VL worker; sticker list/save/remove keep working when unavailable.',
       hint_stickerEmbeddingIndexFile: 'JSON vector cache; missing vectors rebuild on the next search.',
       hint_memeGalleryDir: 'Gallery root (images/ + gallery.json + vector index). Change in cordis.patch.yml; reload to apply.',
+      hint_localEmbeddingEnabled: 'Master switch for the local embedding models (on by default). When off, no local model is loaded: the BGE text tower and the local Qwen multimodal worker are neither loaded nor used. With the cloud switch also off, semantic search and recall are disabled entirely (qq_memory search returns an explicit disabled error, automatic recall and send-recall skip silently, sticker/meme search return empty).',
       hint_apiEmbeddingEnabled: 'Master switch: off = local models (current default); on = memory, group slang, chat archives and sticker originals go to a cloud embedding endpoint and the local model worker no longer prewarms.',
       hint_apiEmbeddingFormat: 'openai: OpenAI-compatible /embeddings API (baseUrl is …/v1 or …/compatible-mode/v1). dashscope: DashScope multimodal embedding API (baseUrl is the full multimodal-embedding endpoint).',
       hint_apiEmbeddingBaseUrl: 'For openai, …/v1 or …/compatible-mode/v1 (requests go to <baseUrl>/embeddings); for dashscope, the full multimodal-embedding endpoint.',
@@ -1252,8 +1259,8 @@ window.__ModuleLoader__.load({
 
     /**
      * The saved on/off state of a boolean field, mirroring resolveConfig's
-     * live getters: default-true switches are off only on an explicit false;
-     * default-false switches (styleGateEnabled, mediaDownloadAmbient,
+     * live getters: default-true switches (localEmbeddingEnabled) are off only
+     * on an explicit false; default-false switches (styleGateEnabled, mediaDownloadAmbient,
      * apiEmbeddingEnabled) are on only on an explicit true.
      */
     function savedBoolean(name, raw) {
@@ -2584,6 +2591,7 @@ window.__ModuleLoader__.load({
           h(BoundField, { name: 'stickerEmbeddingModelDir', ctx }),
           h(BoundField, { name: 'stickerEmbeddingPython', ctx }),
           h(BoundField, { name: 'stickerEmbeddingIndexFile', ctx }))),
+        h(BoundField, { name: 'localEmbeddingEnabled', ctx }),
         h(FoldSection, {
           id: 'qq-supervisor-api-embedding',
           title: t('apiEmbeddingGroup'),

@@ -108,6 +108,8 @@ export class StickerService {
     const directory = this.stickerRoot()
     const { modelDir, pythonPath, indexFile } = this.rt.getStickerEmbeddingPaths()
     const selected = this.rt.resolveMultimodalEmbedder()
+    // Provider 'none' (local off + API unavailable): no worker, no index.
+    if (selected.provider === 'none') return undefined
     const key = JSON.stringify({ directory, modelDir, pythonPath, indexFile, provider: selected.provider, providerKey: selected.key })
     if (this.rt.stickerSemantic === undefined || this.rt.stickerSemanticKey !== key) {
       // Do not call the old index's stop(): its embedder is now the shared
@@ -141,7 +143,19 @@ export class StickerService {
     if (this.rt.config.stickerEmbeddingEnabled === false) {
       throw new Error('sticker semantic search is disabled by stickerEmbeddingEnabled=false')
     }
-    return await this.getStickerSemanticIndex().search({
+    const index = this.getStickerSemanticIndex()
+    if (index === undefined) {
+      return {
+        query,
+        model: 'none',
+        indexed: 0,
+        matched: 0,
+        hits: [],
+        disabled: true,
+        warning: 'sticker semantic search is disabled: both local and API embedding are disabled',
+      }
+    }
+    return await index.search({
       query,
       limit: input.limit,
       minScore: input.minScore,
@@ -152,7 +166,9 @@ export class StickerService {
   /** Load the sticker vector index and make the local model worker resident. */
   async warmStickerSemanticIndex() {
     if (this.rt.config.stickerEmbeddingEnabled === false) return undefined
-    return await this.getStickerSemanticIndex().warmUp()
+    const index = this.getStickerSemanticIndex()
+    if (index === undefined) return undefined
+    return await index.warmUp()
   }
 
   /** @param {string} spec */

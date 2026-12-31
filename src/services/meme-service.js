@@ -26,6 +26,8 @@ export class MemeService {
     const directory = this.#memeGalleryPaths()
     const { modelDir, pythonPath, indexFile } = this.rt.getStickerEmbeddingPaths()
     const selected = this.rt.resolveMultimodalEmbedder()
+    // Provider 'none' (local off + API unavailable): no worker, no gallery.
+    if (selected.provider === 'none') return undefined
     const key = JSON.stringify({ directory, modelDir, pythonPath, indexFile, provider: selected.provider, providerKey: selected.key })
     if (this.rt.memeGallery === undefined || this.rt.memeGalleryKey !== key) {
       // Same rule as the sticker index: in API mode modelId/modelDir come from
@@ -46,7 +48,9 @@ export class MemeService {
   /** Load the separate meme gallery metadata/vectors during background prewarm. */
   async warmMemeGallery() {
     if (this.rt.config.memeGalleryEnabled === false || this.rt.config.stickerEmbeddingEnabled === false) return undefined
-    return await this.getMemeGallery().warmUp()
+    const gallery = this.getMemeGallery()
+    if (gallery === undefined) return undefined
+    return await gallery.warmUp()
   }
 
   /**
@@ -83,6 +87,8 @@ export class MemeService {
     const task = this.rt.memeGalleryIngestChain.then(async () => {
       if (this.rt.stopping) return
       const gallery = this.getMemeGallery()
+      // Embeddings disabled (local off + API unavailable): nothing to index.
+      if (gallery === undefined) return
       const images = []
       const mayCaptureImages = snapshot.addressed || this.rt.config.memeGalleryCaptureAmbient !== false
       if (mayCaptureImages && snapshot.attachments.length > 0) {
@@ -187,7 +193,20 @@ export class MemeService {
     const minSimilarity = typeof input.minSimilarity === 'number' && Number.isFinite(input.minSimilarity)
       ? Math.max(0, Math.min(1, input.minSimilarity))
       : 0
-    const result = await this.getMemeGallery().search({
+    const gallery = this.getMemeGallery()
+    if (gallery === undefined) {
+      return {
+        ok: true,
+        action: 'search',
+        chatKey,
+        disabled: true,
+        warning: 'meme gallery search is disabled: both local and API embedding are disabled',
+        indexed: 0,
+        matched: 0,
+        hits: [],
+      }
+    }
+    const result = await gallery.search({
       chatKey,
       ...(query.length > 0 ? { query } : {}),
       ...(imagePath === undefined ? {} : { imagePath }),
@@ -204,6 +223,18 @@ export class MemeService {
     }
     const chatKey = this.#currentMemeChatKey()
     const gallery = this.getMemeGallery()
+    if (gallery === undefined) {
+      return {
+        ok: true,
+        action: 'status',
+        chatKey,
+        disabled: true,
+        warning: 'meme gallery is unavailable: both local and API embedding are disabled',
+        entries: 0,
+        images: 0,
+        vectors: 0,
+      }
+    }
     return { ok: true, action: 'status', chatKey, ...(await gallery.status(chatKey)) }
   }
 }

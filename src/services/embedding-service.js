@@ -106,6 +106,7 @@ export class EmbeddingService {
   getEmbeddingProviderKey() {
     const settings = this.getApiEmbeddingSettings()
     if (settings.configured) return settings.key
+    if (this.rt.config.localEmbeddingEnabled === false) return 'none'
     return `local:${path.resolve(this.rt.getStickerEmbeddingPaths().modelDir)}`
   }
 
@@ -131,11 +132,13 @@ export class EmbeddingService {
   /**
    * Text-side embedder shared by qq_memory search and history semantic
    * indexing (the local BGE text tower, or the configured API). A configured
-   * API wins; incomplete configuration fails open to the local ONNX model.
+   * API wins; incomplete configuration fails open to the local ONNX model
+   * when localEmbeddingEnabled is on. When the local models are switched off
+   * and no API is usable, nothing is loaded and provider 'none' is returned.
    *
    * Async because the local embedder module is imported lazily: resolving an
    * API provider must not load Transformers.js/ONNX at all.
-   * @returns {Promise<{ embedder: any, provider: 'api' | 'local', modelDir: string, key: string }>}
+   * @returns {Promise<{ embedder: any, provider: 'api' | 'local' | 'none', modelDir: string, key: string }>}
    */
   async resolveTextEmbedder() {
     const settings = this.getApiEmbeddingSettings()
@@ -144,10 +147,18 @@ export class EmbeddingService {
         const embedder = new ApiEmbedder({ ...settings.options, fetchImpl: this.rt.fetchImpl })
         return { embedder, provider: 'api', modelDir: embedder.meta.dir, key: settings.key }
       } catch (error) {
-        this.rt.log('warn', `API text embedder unavailable (${String(error?.message ?? error)}); falling back to the local memory embedding model`)
+        if (this.rt.config.localEmbeddingEnabled !== false) {
+          this.rt.log('warn', `API text embedder unavailable (${String(error?.message ?? error)}); falling back to the local memory embedding model`)
+        }
       }
-    } else if (this.rt.config.apiEmbeddingEnabled === true) {
+    } else if (this.rt.config.apiEmbeddingEnabled === true && this.rt.config.localEmbeddingEnabled !== false) {
       this.rt.log('warn', `API embedding is enabled but ${settings.reason}; falling back to the local memory embedding model`)
+    }
+    if (this.rt.config.localEmbeddingEnabled === false) {
+      if (settings.configured || this.rt.config.apiEmbeddingEnabled === true) {
+        this.rt.log('warn', 'local embedding disabled and API embedding is unavailable; semantic search and recall are disabled')
+      }
+      return { embedder: undefined, provider: 'none', modelDir: '', key: 'none' }
     }
     const modelDir = this.rt.getMemoryEmbeddingModelDir()
     const { getLocalMemoryEmbedder } = await import('../memory-search.js')
@@ -157,8 +168,9 @@ export class EmbeddingService {
   /**
    * Multimodal embedder shared by sticker image search, meme gallery and the
    * send-recall VL text tower: the remote API when fully configured, else the
-   * resident local Python/Qwen worker.
-   * @returns {{ embedder: any, provider: 'api' | 'local', modelDir: string, modelId: string | undefined, key: string }}
+   * resident local Python/Qwen worker (unless localEmbeddingEnabled is off,
+   * in which case nothing is started and provider 'none' is returned).
+   * @returns {{ embedder: any, provider: 'api' | 'local' | 'none', modelDir: string, modelId: string | undefined, key: string }}
    */
   resolveMultimodalEmbedder() {
     const settings = this.getApiEmbeddingSettings()
@@ -167,10 +179,18 @@ export class EmbeddingService {
         const embedder = this.getApiMultimodalEmbedder()
         return { embedder, provider: 'api', modelDir: embedder.meta.dir, modelId: embedder.meta.id, key: settings.key }
       } catch (error) {
-        this.rt.log('warn', `API multimodal embedder unavailable (${String(error?.message ?? error)}); falling back to the local multimodal worker`)
+        if (this.rt.config.localEmbeddingEnabled !== false) {
+          this.rt.log('warn', `API multimodal embedder unavailable (${String(error?.message ?? error)}); falling back to the local multimodal worker`)
+        }
       }
-    } else if (settings.reason !== 'disabled' && this.rt.config.apiEmbeddingEnabled === true) {
+    } else if (settings.reason !== 'disabled' && this.rt.config.apiEmbeddingEnabled === true && this.rt.config.localEmbeddingEnabled !== false) {
       this.rt.log('warn', `API embedding is enabled but ${settings.reason}; falling back to the local multimodal worker`)
+    }
+    if (this.rt.config.localEmbeddingEnabled === false) {
+      if (settings.configured || this.rt.config.apiEmbeddingEnabled === true) {
+        this.rt.log('warn', 'local embedding disabled and API embedding is unavailable; multimodal semantic search and recall are disabled')
+      }
+      return { embedder: undefined, provider: 'none', modelDir: '', modelId: undefined, key: 'none' }
     }
     const { modelDir } = this.getStickerEmbeddingPaths()
     return { embedder: this.getStickerEmbeddingWorker(), provider: 'local', modelDir, modelId: undefined, key: `local:${modelDir}` }
@@ -184,6 +204,10 @@ export class EmbeddingService {
       ? (path.isAbsolute(configuredSlang) ? path.normalize(configuredSlang) : path.resolve(this.rt.workspaceRoot, configuredSlang))
       : undefined
     const selected = this.resolveMultimodalEmbedder()
+    if (selected.provider === 'none') {
+      // Both local and API embeddings are unavailable: no worker, no index.
+      return undefined
+    }
     const key = JSON.stringify({
       memoryPath: this.rt.memoryPath,
       memoryIndexFile,
@@ -218,6 +242,7 @@ export class EmbeddingService {
   async warmSendRecallVlStore() {
     if (this.rt.config.stickerEmbeddingEnabled === false) return undefined
     const store = this.getSendRecallVlStore()
+    if (store === undefined) return undefined
     const memory = await store.memory.ensureFresh()
     const slang = store.slang === undefined ? undefined : await store.slang.ensureFresh()
     return {
