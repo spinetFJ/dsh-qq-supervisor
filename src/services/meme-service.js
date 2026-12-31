@@ -25,12 +25,17 @@ export class MemeService {
   getMemeGallery() {
     const directory = this.#memeGalleryPaths()
     const { modelDir, pythonPath, indexFile } = this.rt.getStickerEmbeddingPaths()
-    const key = JSON.stringify({ directory, modelDir, pythonPath, indexFile })
+    const selected = this.rt.resolveMultimodalEmbedder()
+    const key = JSON.stringify({ directory, modelDir, pythonPath, indexFile, provider: selected.provider, providerKey: selected.key })
     if (this.rt.memeGallery === undefined || this.rt.memeGalleryKey !== key) {
+      // Same rule as the sticker index: in API mode modelId/modelDir come from
+      // ApiEmbedder.meta so the persisted vector index is invalidated when the
+      // remote model or endpoint changes.
       this.rt.memeGallery = new MemeGallery({
         directory,
-        embedder: this.rt.getStickerEmbeddingWorker(),
-        modelDir,
+        embedder: selected.embedder,
+        modelDir: selected.modelDir,
+        ...(selected.modelId === undefined ? {} : { modelId: selected.modelId }),
         log: (level, message) => this.rt.log(level, message),
       })
       this.rt.memeGalleryKey = key

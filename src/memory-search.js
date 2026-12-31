@@ -662,13 +662,7 @@ export class MemorySemanticIndex {
       sourceBytes: source.bytes,
       sourceLines: source.lines,
       modelKey: this.modelKey(),
-      model: {
-        id: meta.id,
-        dir: meta.dir,
-        dtype: meta.dtype,
-        device: meta.device,
-        cacheDir: meta.cacheDir,
-      },
+      model: modelFieldsOf(this.embedder),
       chunking: { maxChars: MEMORY_CHUNK_MAX_CHARS, overlapChars: MEMORY_CHUNK_OVERLAP_CHARS, version: MEMORY_CHUNKER_VERSION },
       chunks,
     }
@@ -710,11 +704,8 @@ export class MemorySemanticIndex {
         modelKey: index.modelKey,
       } : {}),
       model: {
-        id: meta.id ?? MEMORY_EMBEDDING_MODEL_ID,
-        dir: meta.dir ?? this.embedder?.modelDir,
-        dtype: meta.dtype ?? MEMORY_EMBEDDING_DTYPE,
-        device: meta.device ?? MEMORY_EMBEDDING_DEVICE,
-        cacheDir: meta.cacheDir,
+        provider: modelProviderOf(this.embedder),
+        ...modelFieldsOf(this.embedder),
       },
       chunking: { version: MEMORY_CHUNKER_VERSION, maxChars: MEMORY_CHUNK_MAX_CHARS, overlapChars: MEMORY_CHUNK_OVERLAP_CHARS },
     }
@@ -725,17 +716,7 @@ export class MemorySemanticIndex {
     const source = await this.#readSource()
     const index = await this.#readPersisted()
     const payload = this.#statusPayload(index, source)
-    const modelDir = payload.model.dir
-    let modelAvailable = false
-    let missing = []
-    if (typeof modelDir === 'string' && modelDir.length > 0) {
-      missing = []
-      for (const relative of ['config.json', 'tokenizer.json', 'onnx/model_quantized.onnx']) {
-        try { await fs.access(path.join(modelDir, ...relative.split('/'))) } catch { missing.push(relative) }
-      }
-      modelAvailable = missing.length === 0
-    }
-    return { ...payload, model: { ...payload.model, available: modelAvailable, missing } }
+    return { ...payload, model: await embeddingModelAvailability(this.embedder, payload.model) }
   }
 
   /** Force rebuild from the current MEMORY.md, reusing embeddings for unchanged chunk text. */
@@ -816,15 +797,58 @@ export class MemorySemanticIndex {
       newChunks: ensured.newChunks ?? 0,
       reusedChunks: ensured.reusedChunks ?? 0,
       rebuilt: ensured.rebuilt === true,
-      model: index.model,
+      model: {
+        ...(index.model ?? {}),
+        provider: index.model?.provider ?? (typeof index.model?.dtype === 'string' && index.model.dtype === 'api' ? 'api' : 'local'),
+        modelKey: index.modelKey,
+      },
       indexFile: this.indexFile,
     }
   }
 }
 
-async function embeddingModelAvailability(embedder) {
+/**
+ * Provider tag for status payloads: a remote embedding API (meta.dtype
+ * 'api' or an id starting with 'api:') is reported as 'api', everything else
+ * (local ONNX, the Qwen worker, test stubs) as 'local'.
+ */
+function modelProviderOf(embedder) {
   const meta = embedder?.meta ?? {}
-  const modelDir = meta.dir ?? embedder?.modelDir
+  return meta.dtype === 'api' || (typeof meta.id === 'string' && meta.id.startsWith('api:')) ? 'api' : 'local'
+}
+
+/**
+ * Model descriptor shared by status payloads and index summaries. `dir` is
+ * kept verbatim for API providers (a canonical http(s) URL); only local
+ * providers resolve it as a filesystem path.
+ */
+function modelFieldsOf(embedder, fallback) {
+  const meta = embedder?.meta ?? {}
+  const provider = modelProviderOf(embedder)
+  const base = fallback ?? {}
+  const rawDir = base.dir ?? meta.dir ?? embedder?.modelDir
+  const dir = provider === 'api' ? rawDir : (typeof rawDir === 'string' && rawDir.length > 0 ? path.resolve(rawDir) : rawDir)
+  return {
+    provider,
+    id: base.id ?? meta.id ?? MEMORY_EMBEDDING_MODEL_ID,
+    dir,
+    dtype: base.dtype ?? meta.dtype ?? MEMORY_EMBEDDING_DTYPE,
+    device: base.device ?? meta.device ?? MEMORY_EMBEDDING_DEVICE,
+    ...(meta.cacheDir === undefined ? (base.cacheDir === undefined ? {} : { cacheDir: base.cacheDir }) : { cacheDir: meta.cacheDir }),
+  }
+}
+
+/**
+ * Availability for status output. Local models are files on disk, so the
+ * three required files must exist. A remote API embedder has no local files:
+ * constructing it already required a complete, valid configuration (enabled
+ * + baseUrl + model + key), so it is reported available with no local file
+ * check, and `missing` is always empty.
+ */
+async function embeddingModelAvailability(embedder, precomputed) {
+  const base = modelFieldsOf(embedder, precomputed)
+  if (base.provider === 'api') return { ...base, available: true, missing: [] }
+  const modelDir = base.dir
   let available = false
   let missing = []
   if (typeof modelDir === 'string' && modelDir.length > 0) {
@@ -833,15 +857,7 @@ async function embeddingModelAvailability(embedder) {
     }
     available = missing.length === 0
   }
-  return {
-    id: meta.id ?? MEMORY_EMBEDDING_MODEL_ID,
-    dir: modelDir,
-    dtype: meta.dtype ?? MEMORY_EMBEDDING_DTYPE,
-    device: meta.device ?? MEMORY_EMBEDDING_DEVICE,
-    ...(meta.cacheDir === undefined ? {} : { cacheDir: meta.cacheDir }),
-    available,
-    missing,
-  }
+  return { ...base, available, missing }
 }
 
 /**
@@ -990,13 +1006,7 @@ export class SlangSemanticIndex {
       sourceBytes: source.bytes,
       sourceLines: source.lines,
       modelKey: this.modelKey(),
-      model: {
-        id: meta.id,
-        dir: meta.dir,
-        dtype: meta.dtype,
-        device: meta.device,
-        cacheDir: meta.cacheDir,
-      },
+      model: modelFieldsOf(this.embedder),
       chunking: {
         parser: 'markdown-table',
         parserVersion: SLANG_PARSER_VERSION,
@@ -1051,11 +1061,8 @@ export class SlangSemanticIndex {
       parserVersion: SLANG_PARSER_VERSION,
       chunkerVersion: SLANG_CHUNKER_VERSION,
       model: {
-        id: meta.id ?? MEMORY_EMBEDDING_MODEL_ID,
-        dir: meta.dir ?? this.embedder?.modelDir,
-        dtype: meta.dtype ?? MEMORY_EMBEDDING_DTYPE,
-        device: meta.device ?? MEMORY_EMBEDDING_DEVICE,
-        cacheDir: meta.cacheDir,
+        provider: modelProviderOf(this.embedder),
+        ...modelFieldsOf(this.embedder),
       },
       chunking: {
         parser: 'markdown-table',

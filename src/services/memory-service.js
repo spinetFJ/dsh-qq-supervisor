@@ -12,7 +12,7 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { appendMemory, appendMarkdownFile, readMemory } from '../memory.js'
-import { getLocalMemoryEmbedder, MultiSourceMemorySearch } from '../memory-search.js'
+import { MultiSourceMemorySearch } from '../memory-search.js'
 import { HistorySemanticIndex } from '../history-semantic-index.js'
 import { clipUtf8 } from '../lib/text.js'
 
@@ -75,7 +75,7 @@ export class MemoryService {
       error.code = 'SLANG_FILE_NOT_FOUND'
       throw error
     }
-    const store = this.getMemorySearchStore()
+    const store = await this.getMemorySearchStore()
     if (store?.slang === undefined) {
       const error = new Error('group-slang index source is not configured; cannot write the slang table')
       error.code = 'SLANG_NOT_CONFIGURED'
@@ -122,7 +122,12 @@ export class MemoryService {
       : 'E:/models/qq-memory-embedding'
   }
 
-  getMemorySearchStore() {
+  /** Current local memory embedding model directory (public for the runtime selector). */
+  memoryEmbeddingModelDir() {
+    return this.#memoryEmbeddingModelDir()
+  }
+
+  async getMemorySearchStore() {
     const modelDir = this.#memoryEmbeddingModelDir()
     const indexDir = path.dirname(this.rt.config.historyFile)
     const memoryIndexFile = path.join(indexDir, 'memory-semantic-index.json')
@@ -131,14 +136,15 @@ export class MemoryService {
       ? (path.isAbsolute(configuredSlang) ? path.normalize(configuredSlang) : path.resolve(this.rt.workspaceRoot, configuredSlang))
       : undefined
     const slangIndexFile = path.join(indexDir, 'slang-semantic-index.json')
-    const key = JSON.stringify({ memoryPath: this.rt.memoryPath, indexDir, modelDir, slangPath: slangPath ?? '' })
+    const selected = await this.rt.resolveTextEmbedder()
+    const key = JSON.stringify({ memoryPath: this.rt.memoryPath, indexDir, modelDir, slangPath: slangPath ?? '', provider: selected.provider, providerKey: selected.key })
     if (this.rt.memorySearchStore === undefined || this.rt.memorySearchStoreKey !== key) {
       this.rt.memorySearchStore = new MultiSourceMemorySearch({
         memoryPath: this.rt.memoryPath,
         memoryIndexFile,
         ...(slangPath === undefined ? {} : { slangPath }),
         slangIndexFile,
-        embedder: getLocalMemoryEmbedder(modelDir),
+        embedder: selected.embedder,
       })
       this.rt.memorySearchStoreKey = key
     }
@@ -149,16 +155,17 @@ export class MemoryService {
     return path.join(path.dirname(this.rt.config.historyFile), 'history-semantic-index.sqlite')
   }
 
-  getHistorySemanticIndex() {
+  async getHistorySemanticIndex() {
     if (this.rt.config.historySemanticEnabled === false || this.rt.historyStore === undefined) return undefined
     const modelDir = this.#memoryEmbeddingModelDir()
     const indexFile = this.#historySemanticIndexFile()
-    const key = JSON.stringify({ historyFile: this.rt.historyStore.file, indexFile, modelDir })
+    const selected = await this.rt.resolveTextEmbedder()
+    const key = JSON.stringify({ historyFile: this.rt.historyStore.file, indexFile, modelDir, provider: selected.provider, providerKey: selected.key })
     if (this.rt.historySemanticIndex === undefined || this.rt.historySemanticIndexKey !== key) {
       this.rt.historySemanticIndex = new HistorySemanticIndex({
         historyStore: this.rt.historyStore,
         indexFile,
-        embedder: getLocalMemoryEmbedder(modelDir),
+        embedder: selected.embedder,
         log: (level, message) => this.rt.log(level, message),
       })
       this.rt.historySemanticIndexKey = key
@@ -174,7 +181,7 @@ export class MemoryService {
   async setupHistorySemanticIndex() {
     try { this.rt.offHistoryArchiveChange?.() } catch { /* ignore */ }
     this.rt.offHistoryArchiveChange = undefined
-    const index = this.getHistorySemanticIndex()
+    const index = await this.getHistorySemanticIndex()
     if (index === undefined) return
     try {
       await index.start()
@@ -189,16 +196,17 @@ export class MemoryService {
   /**
    * Read-only local semantic recall over MEMORY.md. The index is derived from
    * the current file and automatically refreshed; the memory file itself is
-   * never edited here. No network or model provider is used; CPU ONNX only.
+   * never edited here. Uses the local CPU ONNX model by default, or the
+   * configured remote embedding API when apiEmbeddingEnabled is complete.
    * @param {{ query?: string, topK?: number, minSimilarity?: number, mode?: string }} input
    */
   async memorySearch(input = {}) {
-    const result = await this.getMemorySearchStore().search(input)
+    const result = await (await this.getMemorySearchStore()).search(input)
     return { ok: true, action: 'search', ...result }
   }
 
   async memorySearchStatus() {
-    const result = await this.getMemorySearchStore().status()
+    const result = await (await this.getMemorySearchStore()).status()
     const autoRecall = this.rt.autoMemoryRecallSettings()
     return {
       ok: true,
@@ -223,7 +231,7 @@ export class MemoryService {
   }
 
   async memoryReindex(input = {}) {
-    const result = await this.getMemorySearchStore().reindex(input)
+    const result = await (await this.getMemorySearchStore()).reindex(input)
     return { ok: true, action: 'reindex', ...result }
   }
 

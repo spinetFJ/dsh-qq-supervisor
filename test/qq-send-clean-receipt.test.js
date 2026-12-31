@@ -111,6 +111,8 @@ async function makeRuntime(dir, { config = {}, clientCall } = {}) {
     indexDir: path.dirname(runtime.config.historyFile),
     modelDir: path.normalize(runtime.config.memoryEmbeddingModelDir),
     slangPath: '',
+    provider: 'local',
+    providerKey: `local:${path.normalize(runtime.config.memoryEmbeddingModelDir)}`,
   })
   return { runtime, calls, memorySearchCalls }
 }

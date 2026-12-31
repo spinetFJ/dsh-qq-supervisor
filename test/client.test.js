@@ -167,7 +167,7 @@ test('console dictionaries cover tabs, groups, guide, connection and every field
     // chrome & tabs
     'tabsLabel', 'tabOverview', 'tabPersona', 'tabPrompts', 'tabBehavior', 'tabAccess',
     'tabRecall', 'tabMedia', 'tabWorkspace', 'tabConnection',
-    'discard', 'discarded', 'invalidNumber', 'invalidInteger', 'invalidRange',
+    'discard', 'discarded', 'invalidNumber', 'invalidInteger', 'invalidRange', 'invalidOption',
     'fieldLocked', 'fieldLockedHint', 'legacyNotice',
     'statusLoading', 'statusUnavailable', 'connConnected', 'connDisconnected', 'connUnknown',
     // overview & guide
@@ -182,6 +182,8 @@ test('console dictionaries cover tabs, groups, guide, connection and every field
     'promptsBudgetGroup', 'behaviorDigestGroup', 'behaviorSendGroup', 'styleGateGroup', 'styleGateGroupHint',
     'accessHint', 'recallSwitchGroup', 'recallAdvancedGroup', 'recallAdvancedHint',
     'mediaDownloadGroup', 'mediaStickerGroup', 'mediaGalleryGroup', 'modelPathsGroup', 'modelPathsWarning',
+    'apiEmbeddingGroup', 'apiEmbeddingWarning',
+    'apiEmbeddingKeySet', 'apiEmbeddingKeyUnset', 'apiEmbeddingKeyHintSet', 'apiEmbeddingKeyHintUnset',
     'listAdd', 'listRemove', 'listEmpty', 'listRowAria',
     // connection tab
     'connectionTitle', 'connectionHint', 'connTransport', 'connTransportServer', 'connTransportClient',
@@ -333,6 +335,74 @@ test('savedBoolean mirrors resolveConfig live getters', () => {
   assert.equal(savedBoolean('styleGateEnabled', false), false)
   assert.equal(savedBoolean('mediaDownloadAmbient', undefined), false)
   assert.equal(savedBoolean('mediaDownloadAmbient', true), true)
+  assert.equal(savedBoolean('apiEmbeddingEnabled', undefined), false)
+  assert.equal(savedBoolean('apiEmbeddingEnabled', true), true)
+  assert.equal(savedBoolean('apiEmbeddingEnabled', false), false)
+})
+
+test('API embedding fields register on the media tab with a marked secret key', () => {
+  const { FIELDS, TAB_DEFS, isSecretField, secretFieldSet, fieldOptions } = loadExports().__test
+  const names = [
+    'apiEmbeddingEnabled', 'apiEmbeddingFormat', 'apiEmbeddingBaseUrl', 'apiEmbeddingModel',
+    'apiEmbeddingKey', 'apiEmbeddingDimensions', 'apiEmbeddingTimeoutMs', 'apiEmbeddingBatchSize',
+  ]
+  for (const name of names) assert.ok(FIELDS[name], `FIELDS.${name} exists`)
+  const media = TAB_DEFS.find(def => def.id === 'media')
+  for (const name of names) assert.ok(media.fields.includes(name), `${name} in media tab`)
+  // None of them leaked into another tab's save group.
+  for (const def of TAB_DEFS) {
+    if (def.id === 'media') continue
+    for (const name of names) assert.ok(!def.fields.includes(name), `${name} only in media`)
+  }
+  // Types/defaults/bounds mirror the config schema contract.
+  assert.equal(FIELDS.apiEmbeddingEnabled.type, 'boolean')
+  assert.equal(FIELDS.apiEmbeddingEnabled.def, false)
+  assert.equal(FIELDS.apiEmbeddingFormat.type, 'text')
+  assert.equal(FIELDS.apiEmbeddingFormat.def, 'openai')
+  assert.equal(FIELDS.apiEmbeddingBaseUrl.type, 'text')
+  assert.equal(FIELDS.apiEmbeddingBaseUrl.def, '')
+  assert.equal(FIELDS.apiEmbeddingModel.type, 'text')
+  assert.equal(FIELDS.apiEmbeddingModel.def, '')
+  assert.equal(FIELDS.apiEmbeddingKey.type, 'text')
+  assert.equal(FIELDS.apiEmbeddingKey.def, '')
+  assert.deepEqual(realm(FIELDS.apiEmbeddingDimensions), { type: 'number', def: 0, min: 0, max: 4096, integer: true })
+  assert.deepEqual(realm(FIELDS.apiEmbeddingTimeoutMs), { type: 'number', def: 30000, min: 1000, max: 120000, integer: true })
+  assert.deepEqual(realm(FIELDS.apiEmbeddingBatchSize), { type: 'number', def: 16, min: 1, max: 2048, integer: true })
+  // Secret marker: exactly the key field, recognized both from metadata and a Host view.secrets entry.
+  assert.equal(FIELDS.apiEmbeddingKey.secret, true)
+  for (const name of names) assert.equal(isSecretField(name), name === 'apiEmbeddingKey', `${name} secret marker`)
+  const view = { namespaces: [{ ns: 'qq-supervisor', secrets: [{ path: ['apiEmbeddingKey'], set: true }] }] }
+  assert.equal(isSecretField('apiEmbeddingKey', view), true)
+  assert.equal(isSecretField('apiEmbeddingModel', view), false)
+  assert.equal(secretFieldSet('apiEmbeddingKey', view), true)
+  assert.equal(secretFieldSet('apiEmbeddingKey', { namespaces: [{ ns: 'qq-supervisor', secrets: [{ path: ['apiEmbeddingKey'], set: false }] }] }), false)
+  // No secrets list published -> configured state is unknown (null), not false.
+  assert.equal(secretFieldSet('apiEmbeddingKey', null), null)
+  assert.equal(secretFieldSet('apiEmbeddingKey', { namespaces: [{ ns: 'qq-supervisor' }] }), null)
+  // Fixed format choices are advertised for the select control, and only there.
+  assert.deepEqual(realm(fieldOptions('apiEmbeddingFormat')), ['openai', 'dashscope'])
+  assert.equal(fieldOptions('apiEmbeddingBaseUrl'), null)
+  assert.deepEqual(realm(FIELDS.apiEmbeddingFormat.options), ['openai', 'dashscope'])
+  // Schema-envelope fallback: union of const literals yields the same options.
+  const envelopeView = {
+    namespaces: [{
+      ns: 'qq-supervisor',
+      schema: {
+        uid: 1,
+        refs: {
+          1: { type: 'object', meta: {}, dict: { apiEmbeddingFormat: 2, apiEmbeddingBaseUrl: 5 } },
+          2: { type: 'union', meta: {}, list: [3, 4] },
+          3: { type: 'const', meta: {}, value: 'openai' },
+          4: { type: 'const', meta: {}, value: 'dashscope' },
+          5: { type: 'string', meta: {} },
+        },
+      },
+    }],
+  }
+  assert.deepEqual(realm(fieldOptions('apiEmbeddingFormat', envelopeView)), ['openai', 'dashscope'])
+  assert.equal(fieldOptions('apiEmbeddingBaseUrl', envelopeView), null)
+  // Sanity: an unrelated view doesn't change the metadata answer.
+  assert.deepEqual(realm(fieldOptions('apiEmbeddingFormat', { namespaces: [] })), ['openai', 'dashscope'])
 })
 
 test('planTabOps writes only gated-live changed fields of one tab', () => {
@@ -426,6 +496,104 @@ test('planTabOps handles lists, text, persona slots and templates', () => {
   const bakedLive = new Set(['transport', 'listenPort'])
   assert.deepEqual(realm(planTabOps(['transport', 'listenPort'], { transport: 'client', listenPort: '1234' },
     { transport: 'server', listenPort: 6199 }, bakedLive, true).ops), [])
+})
+
+test('planTabOps keeps the API embedding secret write-only and validates its other fields', () => {
+  const { planTabOps, TAB_DEFS } = loadExports().__test
+  const media = TAB_DEFS.find(def => def.id === 'media')
+  const all = new Set(TAB_DEFS.flatMap(def => def.fields))
+  const base = {
+    apiEmbeddingEnabled: false,
+    apiEmbeddingFormat: 'openai',
+    apiEmbeddingBaseUrl: '',
+    apiEmbeddingModel: '',
+    apiEmbeddingDimensions: 0,
+    apiEmbeddingTimeoutMs: 30000,
+    apiEmbeddingBatchSize: 16,
+  }
+  // The Host strips the key from every read: base has no apiEmbeddingKey at all.
+  // A blank draft must write NOTHING for the key — never an unset that would
+  // wipe the stored credential.
+  const blank = planTabOps(media.fields, { apiEmbeddingKey: '' }, base, all, true)
+  assert.equal(blank.invalid, false)
+  assert.deepEqual(realm(blank.ops), [])
+  assert.deepEqual(realm(planTabOps(media.fields, { apiEmbeddingKey: '   ' }, base, all, true).ops), [])
+  // Even when a stale snapshot somehow carried the redacted/old value, a blank
+  // draft still writes nothing.
+  assert.deepEqual(realm(planTabOps(media.fields, { apiEmbeddingKey: '' }, { ...base, apiEmbeddingKey: 'old-key' }, all, true).ops), [])
+  // An explicitly typed key is trimmed and set.
+  assert.deepEqual(realm(planTabOps(media.fields, { apiEmbeddingKey: '  sk-new  ' }, base, all, true).ops), [
+    { op: 'set', path: ['apiEmbeddingKey'], value: 'sk-new' },
+  ])
+  // Read-only document or a non-live field: the secret never writes.
+  assert.deepEqual(realm(planTabOps(media.fields, { apiEmbeddingKey: 'sk-new' }, base, all, false).ops), [])
+  assert.deepEqual(realm(planTabOps(media.fields, { apiEmbeddingKey: 'sk-new' }, base, new Set([...all].filter(name => name !== 'apiEmbeddingKey')), true).ops), [])
+  // A typed key rides together with the other changed fields of the tab.
+  const combined = planTabOps(media.fields, {
+    apiEmbeddingEnabled: true,
+    apiEmbeddingFormat: 'dashscope',
+    apiEmbeddingBaseUrl: ' https://dashscope.aliyuncs.com/api/v1/services/embeddings/multimodal-embedding/multimodal-embedding ',
+    apiEmbeddingModel: ' multimodal-embedding-v1 ',
+    apiEmbeddingKey: 'sk-1',
+    apiEmbeddingDimensions: '1024',
+    apiEmbeddingTimeoutMs: '45000',
+    apiEmbeddingBatchSize: '32',
+  }, base, all, true)
+  assert.equal(combined.invalid, false)
+  assert.deepEqual(realm(combined.ops), [
+    { op: 'set', path: ['apiEmbeddingEnabled'], value: true },
+    { op: 'set', path: ['apiEmbeddingFormat'], value: 'dashscope' },
+    { op: 'set', path: ['apiEmbeddingBaseUrl'], value: 'https://dashscope.aliyuncs.com/api/v1/services/embeddings/multimodal-embedding/multimodal-embedding' },
+    { op: 'set', path: ['apiEmbeddingModel'], value: 'multimodal-embedding-v1' },
+    { op: 'set', path: ['apiEmbeddingKey'], value: 'sk-1' },
+    { op: 'set', path: ['apiEmbeddingDimensions'], value: 1024 },
+    { op: 'set', path: ['apiEmbeddingTimeoutMs'], value: 45000 },
+    { op: 'set', path: ['apiEmbeddingBatchSize'], value: 32 },
+  ])
+  // Format is a closed set: an unknown value blocks the save, a valid one writes.
+  const badFormat = planTabOps(media.fields, { apiEmbeddingFormat: 'bogus', apiEmbeddingModel: 'm' }, base, all, true)
+  assert.equal(badFormat.invalid, true)
+  assert.deepEqual(realm(badFormat.ops), [{ op: 'set', path: ['apiEmbeddingModel'], value: 'm' }])
+  assert.deepEqual(realm(planTabOps(media.fields, { apiEmbeddingFormat: 'openai' }, base, all, true).ops), [])
+  assert.deepEqual(realm(planTabOps(media.fields, { apiEmbeddingFormat: 'dashscope' }, { ...base, apiEmbeddingFormat: 'dashscope' }, all, true).ops), [])
+  // Numeric bounds mirror the schema.
+  assert.equal(planTabOps(media.fields, { apiEmbeddingDimensions: '4097' }, base, all, true).invalid, true)
+  assert.equal(planTabOps(media.fields, { apiEmbeddingDimensions: '-1' }, base, all, true).invalid, true)
+  assert.equal(planTabOps(media.fields, { apiEmbeddingDimensions: '1.5' }, base, all, true).invalid, true)
+  assert.equal(planTabOps(media.fields, { apiEmbeddingTimeoutMs: '999' }, base, all, true).invalid, true)
+  assert.equal(planTabOps(media.fields, { apiEmbeddingTimeoutMs: '120001' }, base, all, true).invalid, true)
+  assert.equal(planTabOps(media.fields, { apiEmbeddingBatchSize: '0' }, base, all, true).invalid, true)
+  assert.equal(planTabOps(media.fields, { apiEmbeddingBatchSize: '2049' }, base, all, true).invalid, true)
+  assert.equal(planTabOps(media.fields, { apiEmbeddingDimensions: '0' }, base, all, true).ops.length, 0)
+  // Clearing a numeric draft unsets the stored override (the field
+  // re-inherits its default); it writes nothing when the field was unset.
+  assert.deepEqual(realm(planTabOps(media.fields, { apiEmbeddingDimensions: '' }, { ...base, apiEmbeddingDimensions: 1024 }, all, true).ops), [
+    { op: 'unset', path: ['apiEmbeddingDimensions'] },
+  ])
+  // Only an unset field (no stored number) writes nothing on a blank draft.
+  const noDimensions = { ...base }
+  delete noDimensions.apiEmbeddingDimensions
+  assert.deepEqual(realm(planTabOps(media.fields, { apiEmbeddingDimensions: '' }, noDimensions, all, true).ops), [])
+  assert.deepEqual(realm(planTabOps(media.fields, { apiEmbeddingDimensions: '' }, { ...base, apiEmbeddingDimensions: 0 }, all, true).ops), [
+    { op: 'unset', path: ['apiEmbeddingDimensions'] },
+  ])
+  assert.deepEqual(realm(planTabOps(media.fields, { apiEmbeddingTimeoutMs: '' }, { ...base, apiEmbeddingTimeoutMs: 60000 }, all, true).ops), [
+    { op: 'unset', path: ['apiEmbeddingTimeoutMs'] },
+  ])
+  // Empty baseUrl/model drafts clear an override; typed values are trimmed.
+  assert.deepEqual(realm(planTabOps(media.fields, { apiEmbeddingBaseUrl: '', apiEmbeddingModel: '  ' },
+    { ...base, apiEmbeddingBaseUrl: 'https://x/v1', apiEmbeddingModel: 'text-embedding-v4' }, all, true).ops), [
+    { op: 'unset', path: ['apiEmbeddingBaseUrl'] },
+    { op: 'unset', path: ['apiEmbeddingModel'] },
+  ])
+  assert.deepEqual(realm(planTabOps(media.fields, { apiEmbeddingBaseUrl: 'https://x/v1' }, base, all, true).ops), [
+    { op: 'set', path: ['apiEmbeddingBaseUrl'], value: 'https://x/v1' },
+  ])
+  // Enabled is a plain boolean switch: only a change from the saved state writes.
+  assert.deepEqual(realm(planTabOps(media.fields, { apiEmbeddingEnabled: true }, base, all, true).ops), [
+    { op: 'set', path: ['apiEmbeddingEnabled'], value: true },
+  ])
+  assert.deepEqual(realm(planTabOps(media.fields, { apiEmbeddingEnabled: false }, base, all, true).ops), [])
 })
 
 test('setup guide steps derive defensively from the status payload', () => {

@@ -5,7 +5,10 @@
  * qq_sticker search. Sticker images still use the image path; this adapter
  * only requests text vectors through the text tower. The derived send-recall
  * indexes live beside the sticker vector cache and are separate from the
- * existing BGE memory/slang indexes.
+ * existing BGE memory/slang indexes. When the remote embedding API is
+ * selected, `worker` is an ApiEmbedder duck-typed the same way (embedTexts
+ * takes the same explicit prompt), and the index metadata comes from its
+ * `meta` so switching provider or model rebuilds the derived index.
  */
 
 import path from 'node:path'
@@ -38,12 +41,19 @@ export function sendRecallVlIndexPaths(stickerEmbeddingIndexFile) {
  */
 export class QwenTextEmbedder {
   /**
-   * @param {{ worker: { embedTexts(texts: string[], options?: { prompt?: string }): Promise<number[][]> }, modelDir: string }} options
+   * @param {{ worker: { embedTexts(texts: string[], options?: { prompt?: string }): Promise<number[][]>, meta?: any }, modelDir: string, modelId?: string }} options
    */
-  constructor({ worker, modelDir }) {
+  constructor({ worker, modelDir, modelId }) {
     this.worker = worker
-    this.modelDir = path.resolve(modelDir)
-    this.meta = {
+    const apiMeta = modelId !== undefined && worker?.meta !== undefined && typeof worker.meta === 'object' ? worker.meta : undefined
+    this.modelDir = apiMeta !== undefined ? String(modelDir ?? '') : path.resolve(modelDir)
+    this.meta = apiMeta !== undefined ? {
+      id: modelId,
+      dir: apiMeta.dir ?? this.modelDir,
+      dtype: apiMeta.dtype ?? 'api',
+      device: apiMeta.device ?? 'api',
+      cacheDir: apiMeta.cacheDir,
+    } : {
       id: SEND_RECALL_EMBEDDING_MODEL_ID,
       dir: this.modelDir,
       dtype: 'bfloat16',

@@ -225,7 +225,7 @@ export class SendRecallService {
     let timer
     let timedOut = false
     try {
-      const store = this.getMemorySearchStore()
+      const store = await this.getMemorySearchStore()
       const attempt = (async () => {
         try {
           if (usingReasoning) {

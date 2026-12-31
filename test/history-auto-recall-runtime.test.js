@@ -79,6 +79,8 @@ function memoryStoreKey(runtime) {
     indexDir,
     modelDir: path.normalize(runtime.config.memoryEmbeddingModelDir),
     slangPath: slangPath ?? '',
+    provider: 'local',
+    providerKey: `local:${path.normalize(runtime.config.memoryEmbeddingModelDir)}`,
   })
 }
 

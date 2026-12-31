@@ -321,6 +321,8 @@ test('qq_memory slang_append writes only 群梗摘录.md, refreshes its index, a
       indexDir,
       modelDir,
       slangPath: resolvedSlang ?? '',
+      provider: 'local',
+      providerKey: `local:${modelDir}`,
     })
 
     const row = '| 新梗测试 | 这是新加的梗。 | 测试群 | 测试用。 | 无 |'

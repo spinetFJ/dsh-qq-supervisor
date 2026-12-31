@@ -39,6 +39,8 @@ function memeGalleryKey(runtime) {
     modelDir: path.normalize(runtime.config.stickerEmbeddingModelDir),
     pythonPath: path.normalize(runtime.config.stickerEmbeddingPython),
     indexFile: path.normalize(runtime.config.stickerEmbeddingIndexFile),
+    provider: 'local',
+    providerKey: `local:${path.normalize(runtime.config.stickerEmbeddingModelDir)}`,
   })
 }
 

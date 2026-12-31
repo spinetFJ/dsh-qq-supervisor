@@ -131,6 +131,8 @@ export class QQSupervisorRuntime {
     this.stickerSemanticKey = undefined
     this.stickerEmbeddingWorker = undefined
     this.stickerEmbeddingWorkerKey = undefined
+    this.apiMultimodalEmbedder = undefined
+    this.apiMultimodalEmbedderKey = undefined
     this.sendRecallVlStore = undefined
     this.sendRecallVlStoreKey = undefined
     this.memeGallery = undefined
@@ -346,6 +348,10 @@ export class QQSupervisorRuntime {
     this.sessionId = meta.supervisorSessionId
     this.tools = buildTools(this)
     this.installComputerUseGuard()
+    // Seed the provider fingerprint before the index is built: the first
+    // syncVolatileConfig call below then sees "no change" instead of treating
+    // the provider as just switched and restarting the index a second time.
+    this.lastVolatileSync = { ...(this.lastVolatileSync ?? {}), embeddingProvider: this.#embeddingProviderFingerprint() }
     await this.setupHistorySemanticIndex()
 
     // Thought-side memory recall is split out of this runtime: the service
@@ -586,6 +592,10 @@ export class QQSupervisorRuntime {
       sendRecallMemoryTextMinSimilarity: config.sendRecallMemoryTextMinSimilarity,
       sendRecallSlangReasoningMinSimilarity: config.sendRecallSlangReasoningMinSimilarity,
       sendRecallSlangTextMinSimilarity: config.sendRecallSlangTextMinSimilarity,
+      // Embedding provider selection (remote API vs local models). The full
+      // apiEmbedding* options live on the live config getters; this snapshot
+      // is only the "did the provider selection change?" fingerprint.
+      embeddingProvider: this.#embeddingProviderFingerprint(),
     }
     this.lastVolatileSync = next
     // Existing persona-mirror / sticker-relocation behavior stays unconditional
@@ -629,6 +639,15 @@ export class QQSupervisorRuntime {
         this.#setupHistorySemanticIndexLive()
       } else {
         this.#teardownHistorySemanticIndexLive()
+      }
+    } else if (previous.embeddingProvider !== undefined && previous.embeddingProvider !== next.embeddingProvider) {
+      // Same live enable/disable semantics, but the provider (local <-> API,
+      // model, endpoint, dimensions) changed: drop the derived stores so the
+      // next call rebuilds them with the new embedder, then restart the
+      // history index if it is enabled and the runtime has been started.
+      this.invalidateEmbeddingCaches()
+      if (next.historySemanticEnabled && this.historySemanticIndex !== undefined) {
+        this.#teardownAndSetupHistorySemanticIndexLive()
       }
     }
     if (this.sendRecall !== undefined) {
@@ -695,6 +714,73 @@ export class QQSupervisorRuntime {
         try { await index?.stop() } catch (error) { this.log('warn', `history semantic index stop: ${String(error?.message ?? error)}`) }
       })
       .catch(error => this.log('warn', `history semantic index live teardown failed: ${String(error?.message ?? error)}`))
+    this.historySemanticSetupTask = task
+    void task.finally(() => {
+      if (this.historySemanticSetupTask === task) this.historySemanticSetupTask = undefined
+    })
+    return task
+  }
+
+  /**
+   * Provider-selection fingerprint used by syncVolatileConfig: changes when
+   * the API switch, format, base URL, model, requested dimensions or the
+   * local model directory change. The API key is deliberately NOT part of it:
+   * replacing a key does not change vector space, so it must not rebuild
+   * indexes; the next lazily built embedder picks up the new key.
+   */
+  #embeddingProviderFingerprint() {
+    const config = this.config
+    return JSON.stringify({
+      enabled: config.apiEmbeddingEnabled === true,
+      format: config.apiEmbeddingFormat === 'dashscope' ? 'dashscope' : 'openai',
+      baseUrl: String(config.apiEmbeddingBaseUrl ?? '').trim(),
+      model: String(config.apiEmbeddingModel ?? '').trim(),
+      dimensions: Number(config.apiEmbeddingDimensions),
+      localModelDir: String(config.memoryEmbeddingModelDir ?? '').trim(),
+      localStickerModelDir: String(config.stickerEmbeddingModelDir ?? '').trim(),
+    })
+  }
+
+  /**
+   * Drop every cached embedding consumer so the next access rebuilds it with
+   * the currently selected provider. Nothing here exposes secrets: caches
+   * hold embedder instances only in memory. The local worker is left alone
+   * (its own lifecycle owns it); only the stores referencing it are dropped.
+   */
+  invalidateEmbeddingCaches() {
+    this.memorySearchStore = undefined
+    this.memorySearchStoreKey = undefined
+    this.sendRecallVlStore = undefined
+    this.sendRecallVlStoreKey = undefined
+    this.stickerSemantic = undefined
+    this.stickerSemanticKey = undefined
+    this.memeGallery = undefined
+    this.memeGalleryKey = undefined
+    this.apiMultimodalEmbedder = undefined
+    this.apiMultimodalEmbedderKey = undefined
+  }
+
+  /**
+   * Serialized provider-change restart of the history semantic index. Chains
+   * onto in-flight setup/teardown so rapid setting changes cannot interleave;
+   * a failure is logged and never propagates to the QQ main path.
+   */
+  #teardownAndSetupHistorySemanticIndexLive() {
+    const generation = this.volatileSyncGeneration
+    const task = (this.historySemanticSetupTask ?? Promise.resolve())
+      .catch(() => {})
+      .then(async () => {
+        if (this.stopping || this.volatileSyncGeneration !== generation) return
+        try { this.offHistoryArchiveChange?.() } catch { /* ignore */ }
+        this.offHistoryArchiveChange = undefined
+        const index = this.historySemanticIndex
+        this.historySemanticIndex = undefined
+        this.historySemanticIndexKey = undefined
+        try { await index?.stop() } catch (error) { this.log('warn', `history semantic index stop: ${String(error?.message ?? error)}`) }
+        if (this.stopping || this.volatileSyncGeneration !== generation || this.config.historySemanticEnabled === false) return
+        await this.setupHistorySemanticIndex()
+      })
+      .catch(error => this.log('warn', `history semantic index provider switch failed: ${String(error?.message ?? error)}`))
     this.historySemanticSetupTask = task
     void task.finally(() => {
       if (this.historySemanticSetupTask === task) this.historySemanticSetupTask = undefined
@@ -1634,7 +1720,7 @@ export class QQSupervisorRuntime {
       }
       minSimilarity = value
     }
-    const index = this.historySemanticIndex ?? this.getHistorySemanticIndex()
+    const index = this.historySemanticIndex ?? await this.getHistorySemanticIndex()
     if (index === undefined) throw new Error('chat-archive semantic index is disabled or unavailable')
     const result = await index.search({
       query: options.query,
@@ -2125,6 +2211,33 @@ export class QQSupervisorRuntime {
    * second 4 GB model load.
    */
   getStickerEmbeddingWorker() { return this.embeddingService.getStickerEmbeddingWorker() }
+
+  /** Remote embedding API settings from the live config (or `{configured:false, reason}`). */
+  getApiEmbeddingSettings() { return this.embeddingService.getApiEmbeddingSettings() }
+
+  /** Current embedding provider cache identity (API key or local model dir). */
+  getEmbeddingProviderKey() { return this.embeddingService.getEmbeddingProviderKey() }
+
+  /** Shared ApiEmbedder instance for the multimodal paths, or undefined when the API is incomplete. */
+  getApiMultimodalEmbedder() { return this.embeddingService.getApiMultimodalEmbedder() }
+
+  /**
+   * Unified text embedder selection (qq_memory, history archive): remote API
+   * when fully configured, else local ONNX. Incomplete config fails open.
+   * @returns {{ embedder: any, provider: 'api' | 'local', modelDir: string, key: string }}
+   */
+  resolveTextEmbedder() { return this.embeddingService.resolveTextEmbedder() }
+
+  /**
+   * Unified multimodal embedder selection (sticker search, meme gallery,
+   * send-recall VL text tower): remote API when fully configured, else the
+   * resident local Python/Qwen worker.
+   * @returns {{ embedder: any, provider: 'api' | 'local', modelDir: string, modelId: string | undefined, key: string }}
+   */
+  resolveMultimodalEmbedder() { return this.embeddingService.resolveMultimodalEmbedder() }
+
+  /** Resolved local memory embedding model directory (text index fallback). */
+  getMemoryEmbeddingModelDir() { return this.memoryService.memoryEmbeddingModelDir() }
 
   /** Sticker semantic index over the shared embedding worker; implementation lives in StickerService. */
   getStickerSemanticIndex() { return this.stickerService.getStickerSemanticIndex() }

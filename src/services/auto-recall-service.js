@@ -70,7 +70,7 @@ export class AutoRecallService {
   }
 
   async #runAutoMemoryRecall(queries, settings) {
-    const store = this.rt.getMemorySearchStore()
+    const store = await this.rt.getMemorySearchStore()
     const all = []
     let rebuilt = false
     let chunks

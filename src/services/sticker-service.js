@@ -107,17 +107,21 @@ export class StickerService {
   getStickerSemanticIndex() {
     const directory = this.stickerRoot()
     const { modelDir, pythonPath, indexFile } = this.rt.getStickerEmbeddingPaths()
-    const key = JSON.stringify({ directory, modelDir, pythonPath, indexFile })
+    const selected = this.rt.resolveMultimodalEmbedder()
+    const key = JSON.stringify({ directory, modelDir, pythonPath, indexFile, provider: selected.provider, providerKey: selected.key })
     if (this.rt.stickerSemantic === undefined || this.rt.stickerSemanticKey !== key) {
       // Do not call the old index's stop(): its embedder is now the shared
       // worker also used by send recall. The worker lifecycle is owned by
       // #getStickerEmbeddingWorker()/runtime.stop(), not by one index.
-      const embedder = this.rt.getStickerEmbeddingWorker()
+      // In API mode the index must carry the API model id (meta.id): the
+      // persisted index records modelId and is rebuilt when it changes, so a
+      // fixed local model id would silently reuse vectors from another model.
       this.rt.stickerSemantic = new StickerSemanticIndex({
         directory,
         indexFile,
-        embedder,
-        modelDir,
+        embedder: selected.embedder,
+        modelDir: selected.modelDir,
+        ...(selected.modelId === undefined ? {} : { modelId: selected.modelId }),
         log: (level, message) => this.rt.log(level, message),
       })
       this.rt.stickerSemanticKey = key

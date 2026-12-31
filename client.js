@@ -82,6 +82,13 @@ window.__ModuleLoader__.load({
      * min/max/integer mirror the schema bounds so an invalid draft blocks the
      * save without rewriting what the user typed. Labels/hints resolve through
      * the inline dictionary as `field_<name>` / `hint_<name>`.
+     *
+     * `secret: true` marks a field whose Host schema declares role('secret'):
+     * the Host strips it from every settings read (value/base/user) and only
+     * reports `view.secrets[].set`, so the console renders a write-only
+     * password input that starts blank and commits only an explicitly typed
+     * value. A blank draft is a no-op — it never unsets the stored key.
+     * `options` lists the fixed choices of a text field and renders a select.
      */
     const FIELDS = {
       // QQ behavior
@@ -150,6 +157,15 @@ window.__ModuleLoader__.load({
       stickerEmbeddingModelDir: { type: 'text', def: 'E:/models/qq-sticker-qwen3vl' },
       stickerEmbeddingPython: { type: 'text', def: 'E:/models/qq-sticker-vl/venv/Scripts/python.exe' },
       stickerEmbeddingIndexFile: { type: 'text', def: 'E:/models/qq-sticker-vl/sticker-index.json' },
+      // API embedding (cloud vectors) — offline local models when disabled
+      apiEmbeddingEnabled: { type: 'boolean', def: false },
+      apiEmbeddingFormat: { type: 'text', def: 'openai', options: ['openai', 'dashscope'] },
+      apiEmbeddingBaseUrl: { type: 'text', def: '' },
+      apiEmbeddingModel: { type: 'text', def: '' },
+      apiEmbeddingKey: { type: 'text', def: '', secret: true },
+      apiEmbeddingDimensions: { type: 'number', def: 0, min: 0, max: 4096, integer: true },
+      apiEmbeddingTimeoutMs: { type: 'number', def: 30000, min: 1000, max: 120000, integer: true },
+      apiEmbeddingBatchSize: { type: 'number', def: 16, min: 1, max: 2048, integer: true },
     }
 
     /**
@@ -185,7 +201,9 @@ window.__ModuleLoader__.load({
         id: 'media',
         fields: ['mediaDownload', 'mediaDownloadAmbient', 'mediaMaxBytes', 'mediaTimeoutMs', 'stickerDir', 'stickerMaxBytes', 'stickerMaxCount',
           'memeGalleryCaptureAmbient', 'localDocsDir', 'localDocsFiles', 'slangFile',
-          'memoryEmbeddingModelDir', 'stickerEmbeddingModelDir', 'stickerEmbeddingPython', 'stickerEmbeddingIndexFile'],
+          'memoryEmbeddingModelDir', 'stickerEmbeddingModelDir', 'stickerEmbeddingPython', 'stickerEmbeddingIndexFile',
+          'apiEmbeddingEnabled', 'apiEmbeddingFormat', 'apiEmbeddingBaseUrl', 'apiEmbeddingModel', 'apiEmbeddingKey',
+          'apiEmbeddingDimensions', 'apiEmbeddingTimeoutMs', 'apiEmbeddingBatchSize'],
       },
       { id: 'workspace', fields: [] },
       { id: 'connection', fields: [] },
@@ -300,6 +318,7 @@ window.__ModuleLoader__.load({
       invalidNumber: '请输入有效数字。',
       invalidInteger: '请输入整数。',
       invalidRange: '数值超出范围：{min} – {max}。',
+      invalidOption: '请从可选项中选择。',
       fieldLocked: '更新插件后可编辑',
       fieldLockedHint: '此字段在当前运行的插件版本里不是热改项：显示的是当前值，更新插件后即可在这里编辑。',
       legacyNotice: '当前宿主未提供实时字段清单，按旧版可热改字段列表开放编辑；其余字段只读。',
@@ -315,7 +334,7 @@ window.__ModuleLoader__.load({
       statSelfId: '登录 QQ 号',
       statWorkspace: '工作区',
       statPersona: '当前人格',
-      statWorker: '本地模型 worker',
+      statWorker: '本地模型 worker（API embedding 开启后改用云端）',
       statArchive: '归档消息数',
       statBacklog: '待汇总消息',
       workerRunning: '预热中',
@@ -355,6 +374,12 @@ window.__ModuleLoader__.load({
       mediaGalleryGroup: '梗图库与资料',
       modelPathsGroup: '本地模型路径',
       modelPathsWarning: '修改这些路径会重启本地模型 worker（显存短暂波动）；请确认路径真实存在后再保存。',
+      apiEmbeddingGroup: 'API embedding（云端向量）',
+      apiEmbeddingWarning: '隐私提示：开启后，记忆、群梗、聊天归档与表情包原文会发送到下方配置的 endpoint。关闭时使用本地模型，数据不出本机。',
+      apiEmbeddingKeySet: '已配置密钥',
+      apiEmbeddingKeyUnset: '未配置密钥',
+      apiEmbeddingKeyHintSet: '已配置密钥（密文已由宿主脱敏）。留空保持不变；输入新值会覆盖旧密钥。',
+      apiEmbeddingKeyHintUnset: '尚未配置密钥。留空保持不变；输入后将保存为新的密钥。',
       listAdd: '添加一行',
       listRemove: '删除此行',
       listEmpty: '（空 = 不限制/使用默认）',
@@ -438,6 +463,14 @@ window.__ModuleLoader__.load({
       field_stickerEmbeddingPython: 'VL worker Python 路径',
       field_stickerEmbeddingIndexFile: '表情包向量索引文件',
       field_memeGalleryDir: '梗图库目录（只读）',
+      field_apiEmbeddingEnabled: '启用 API embedding（云端向量）',
+      field_apiEmbeddingFormat: 'API 格式',
+      field_apiEmbeddingBaseUrl: 'API 地址（Base URL / 端点）',
+      field_apiEmbeddingModel: 'API 模型名',
+      field_apiEmbeddingKey: 'API 密钥',
+      field_apiEmbeddingDimensions: '向量维度',
+      field_apiEmbeddingTimeoutMs: 'API 请求超时（毫秒）',
+      field_apiEmbeddingBatchSize: '单批向量条数',
       // Field hints
       hint_digestIntervalMs: '未 @ 的群消息缓冲后按此间隔汇总投递。默认 300000（5 分钟）。',
       hint_digestAfterSendIntervalMs: '成功发出 QQ 消息后，下一次汇总提前到这个间隔；比常规间隔短才有效果。默认 30000。',
@@ -500,6 +533,14 @@ window.__ModuleLoader__.load({
       hint_stickerEmbeddingPython: 'VL worker 的 Python/venv 解释器路径；不可用时表情包增删发不受影响。',
       hint_stickerEmbeddingIndexFile: '表情包向量 JSON 缓存；缺失会在下次搜索时重建。',
       hint_memeGalleryDir: '梗图库根目录（images/ + gallery.json + 向量索引）。在 cordis.patch.yml 修改，重载生效。',
+      hint_apiEmbeddingEnabled: '总开关：关闭 = 使用本地模型（当前默认）；开启 = 记忆、群梗、聊天归档与表情包原文改发往云端 embedding endpoint，本地模型 worker 不再预热。',
+      hint_apiEmbeddingFormat: 'openai：OpenAI 兼容的 /embeddings 接口（baseUrl 填 …/v1 或 …/compatible-mode/v1）。dashscope：DashScope 多模态 embedding 接口（baseUrl 填完整 multimodal-embedding 端点）。',
+      hint_apiEmbeddingBaseUrl: 'openai 格式填 …/v1 或 …/compatible-mode/v1（请求会拼成 <baseUrl>/embeddings）；dashscope 格式填完整 multimodal-embedding 端点。',
+      hint_apiEmbeddingModel: '模型名，例如 text-embedding-v4、multimodal-embedding-v1、jina-clip-v2。',
+      hint_apiEmbeddingKey: '写入后由宿主保存并脱敏，读回时只显示是否已配置；控件留空保持不变（不会清空旧密钥），输入新值才会覆盖。',
+      hint_apiEmbeddingDimensions: '明确指定向量维度；0 = 不指定，由模型决定（自动）。范围 0–4096。',
+      hint_apiEmbeddingTimeoutMs: '单次 embedding 请求的超时时间（毫秒），范围 1000–120000。默认 30000。',
+      hint_apiEmbeddingBatchSize: '每次请求最多送入的条数，范围 1–2048。默认 16。',
     }
 
     const en = {
@@ -611,6 +652,7 @@ window.__ModuleLoader__.load({
       invalidNumber: 'Enter a valid number.',
       invalidInteger: 'Enter a whole number.',
       invalidRange: 'Out of range: {min} – {max}.',
+      invalidOption: 'Choose one of the available options.',
       fieldLocked: 'Editable after a plugin update',
       fieldLockedHint: 'This field is not live-editable in the running plugin version: the current value is shown, and it becomes editable here after updating the plugin.',
       legacyNotice: 'This Host does not publish its live-field list; editing follows the legacy live-editable set and everything else is read-only.',
@@ -626,7 +668,7 @@ window.__ModuleLoader__.load({
       statSelfId: 'Logged-in QQ id',
       statWorkspace: 'Workspace',
       statPersona: 'Active persona',
-      statWorker: 'Local model worker',
+      statWorker: 'Local model worker (cloud when API embedding is on)',
       statArchive: 'Archived messages',
       statBacklog: 'Pending digest messages',
       workerRunning: 'prewarming',
@@ -666,6 +708,12 @@ window.__ModuleLoader__.load({
       mediaGalleryGroup: 'Meme gallery & references',
       modelPathsGroup: 'Local model paths',
       modelPathsWarning: 'Changing these paths restarts the local model worker (brief VRAM churn); make sure the paths exist before saving.',
+      apiEmbeddingGroup: 'API embedding (cloud vectors)',
+      apiEmbeddingWarning: 'Privacy: once enabled, memory, group slang, chat archives and sticker originals are sent to the endpoint configured below. When disabled, local models are used and data stays on this machine.',
+      apiEmbeddingKeySet: 'key configured',
+      apiEmbeddingKeyUnset: 'no key configured',
+      apiEmbeddingKeyHintSet: 'A key is configured (the Host redacts it). Leave blank to keep it; type a new value to replace it.',
+      apiEmbeddingKeyHintUnset: 'No key is configured yet. Leave blank to keep it unset; type a value to save one.',
       listAdd: 'Add a row',
       listRemove: 'Remove this row',
       listEmpty: '(empty = unrestricted / default)',
@@ -749,6 +797,14 @@ window.__ModuleLoader__.load({
       field_stickerEmbeddingPython: 'VL worker Python path',
       field_stickerEmbeddingIndexFile: 'Sticker vector index file',
       field_memeGalleryDir: 'Meme gallery dir (read-only)',
+      field_apiEmbeddingEnabled: 'Enable API embedding (cloud vectors)',
+      field_apiEmbeddingFormat: 'API format',
+      field_apiEmbeddingBaseUrl: 'Endpoint (base URL / full URL)',
+      field_apiEmbeddingModel: 'API model',
+      field_apiEmbeddingKey: 'API key',
+      field_apiEmbeddingDimensions: 'Vector dimensions',
+      field_apiEmbeddingTimeoutMs: 'API request timeout (ms)',
+      field_apiEmbeddingBatchSize: 'Embedding batch size',
       // Field hints
       hint_digestIntervalMs: 'Buffered non-@ group messages are delivered as one digest at this interval. Default 300000 (5 min).',
       hint_digestAfterSendIntervalMs: 'After a successful QQ send the next digest comes forward to this interval; only shorter than the regular interval has an effect. Default 30000.',
@@ -811,6 +867,14 @@ window.__ModuleLoader__.load({
       hint_stickerEmbeddingPython: 'Python/venv interpreter for the VL worker; sticker list/save/remove keep working when unavailable.',
       hint_stickerEmbeddingIndexFile: 'JSON vector cache; missing vectors rebuild on the next search.',
       hint_memeGalleryDir: 'Gallery root (images/ + gallery.json + vector index). Change in cordis.patch.yml; reload to apply.',
+      hint_apiEmbeddingEnabled: 'Master switch: off = local models (current default); on = memory, group slang, chat archives and sticker originals go to a cloud embedding endpoint and the local model worker no longer prewarms.',
+      hint_apiEmbeddingFormat: 'openai: OpenAI-compatible /embeddings API (baseUrl is …/v1 or …/compatible-mode/v1). dashscope: DashScope multimodal embedding API (baseUrl is the full multimodal-embedding endpoint).',
+      hint_apiEmbeddingBaseUrl: 'For openai, …/v1 or …/compatible-mode/v1 (requests go to <baseUrl>/embeddings); for dashscope, the full multimodal-embedding endpoint.',
+      hint_apiEmbeddingModel: 'Model id, e.g. text-embedding-v4, multimodal-embedding-v1, jina-clip-v2.',
+      hint_apiEmbeddingKey: 'Stored by the Host and redacted on read; the control only reports whether one is set. Leave blank to keep the stored key (never clears it); type a new value to replace it.',
+      hint_apiEmbeddingDimensions: 'Explicit vector dimensions; 0 = unspecified (auto, decided by the model). Range 0–4096.',
+      hint_apiEmbeddingTimeoutMs: 'Timeout of one embedding request in milliseconds, 1000–120000. Default 30000.',
+      hint_apiEmbeddingBatchSize: 'Maximum inputs per request, 1–2048. Default 16.',
     }
 
     const styles = {
@@ -1077,6 +1141,85 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * Whether a console field is a write-only secret slot. Advertised on the
+     * field metadata; a Host `view.secrets` entry `{ path: [name], set }` is
+     * accepted as an additional declaration.
+     * @param {string} field
+     * @param {unknown} [describeView] - the settings.describe() mirror `view`
+     * @returns {boolean}
+     */
+    function isSecretField(field, describeView) {
+      const spec = FIELDS[field]
+      if (spec !== undefined && spec.secret === true) return true
+      const namespaces = describeView !== null && typeof describeView === 'object' && Array.isArray(describeView.namespaces)
+        ? describeView.namespaces : []
+      const entryView = namespaces.find(candidate => candidate !== null && typeof candidate === 'object' && candidate.ns === ENTRY_ID)
+      const secrets = entryView !== undefined && Array.isArray(entryView.secrets) ? entryView.secrets : []
+      return secrets.some(secret => secret !== null && typeof secret === 'object' && Array.isArray(secret.path)
+        && secret.path.length === 1 && secret.path[0] === field)
+    }
+
+    /**
+     * Resolve the secret-field configured state from the describe-mirror view.
+     * The Host strips role('secret') values from `value`/`base`/`user` and
+     * reports `{ path, set }` in `view.secrets` instead, so a configured state
+     * is known only when that list is published; absent it, `set` is unknown
+     * (null) and the caller falls back to a neutral description.
+     * @param {string} field
+     * @param {unknown} [describeView]
+     * @returns {boolean|null}
+     */
+    function secretFieldSet(field, describeView) {
+      const namespaces = describeView !== null && typeof describeView === 'object' && Array.isArray(describeView.namespaces)
+        ? describeView.namespaces : []
+      const entryView = namespaces.find(candidate => candidate !== null && typeof candidate === 'object' && candidate.ns === ENTRY_ID)
+      const secrets = entryView !== undefined && Array.isArray(entryView.secrets) ? entryView.secrets : null
+      if (secrets === null) return null
+      const match = secrets.find(secret => secret !== null && typeof secret === 'object' && Array.isArray(secret.path)
+        && secret.path.length === 1 && secret.path[0] === field)
+      return match !== undefined && typeof match.set === 'boolean' ? match.set : null
+    }
+
+    /**
+     * The allowed values of a text field with fixed choices, read off the field
+     * metadata first and the describe-mirror schema envelope second.
+     * @param {string} name
+     * @param {unknown} [describeView]
+     * @returns {string[]|null}
+     */
+    function fieldOptions(name, describeView) {
+      const spec = FIELDS[name]
+      if (spec !== undefined && Array.isArray(spec.options) && spec.options.length > 0) {
+        return spec.options.filter(option => typeof option === 'string')
+      }
+      const namespaces = describeView !== null && typeof describeView === 'object' && Array.isArray(describeView.namespaces)
+        ? describeView.namespaces : []
+      const entryView = namespaces.find(candidate => candidate !== null && typeof candidate === 'object' && candidate.ns === ENTRY_ID)
+      const envelope = entryView !== undefined ? entryView.schema : null
+      if (envelope === null || typeof envelope !== 'object') return null
+      const refs = envelope.refs !== null && typeof envelope.refs === 'object' ? envelope.refs : null
+      const root = refs !== null && envelope.uid !== undefined ? refs[envelope.uid] : envelope
+      if (root === null || typeof root !== 'object') return null
+      const dict = root.dict !== null && typeof root.dict === 'object' ? root.dict : null
+      if (dict === null) return null
+      let node = dict[name]
+      if (refs !== null && (typeof node === 'number' || typeof node === 'string')) node = refs[node]
+      if (node === null || typeof node !== 'object') return null
+      let values = null
+      if (node.type === 'union' && Array.isArray(node.list)) {
+        values = node.list.map(child => refs !== null && (typeof child === 'number' || typeof child === 'string') ? refs[child] : child)
+          .map(child => typeof child === 'string' ? child
+            : child !== null && typeof child === 'object' && child.type === 'const' ? child.value : undefined)
+          .filter(value => value !== undefined)
+      } else if (Array.isArray(node.meta?.options)) {
+        values = node.meta.options
+      } else if (node.type === 'string' && node.meta?.enum !== undefined) {
+        values = node.meta.enum
+      }
+      return values !== null && values.length > 0 && values.every(value => typeof value === 'string') ? values : null
+    }
+
+    /**
      * Parse a numeric draft the way the host settings-form does: empty clears
      * (re-inherit the default), a finite number sets, anything else blocks the
      * save without rewriting the input. Bounds mirror the Config schema.
@@ -1110,11 +1253,12 @@ window.__ModuleLoader__.load({
     /**
      * The saved on/off state of a boolean field, mirroring resolveConfig's
      * live getters: default-true switches are off only on an explicit false;
-     * styleGateEnabled (default false) is on only on an explicit true.
+     * default-false switches (styleGateEnabled, mediaDownloadAmbient,
+     * apiEmbeddingEnabled) are on only on an explicit true.
      */
     function savedBoolean(name, raw) {
       const spec = FIELDS[name]
-      if (name === 'styleGateEnabled') return raw === true
+      if (spec !== undefined && spec.def === false) return raw === true
       if (spec !== undefined && spec.def === true) return raw !== false
       return raw === true
     }
@@ -1157,6 +1301,16 @@ window.__ModuleLoader__.load({
         if (!isFieldEditable(name, liveFields, canWrite)) continue
         const draft = tabDrafts[name]
         if (draft === undefined) continue
+        // Secret fields are write-only: the Host never shows the stored value,
+        // so a blank draft means "keep the stored key" (never unset) and only
+        // an explicitly typed value is written. The stored key cannot be
+        // cleared from this console.
+        if (isSecretField(name)) {
+          if (typeof draft !== 'string') continue
+          const next = draft.trim()
+          if (next.length > 0) push(name, next)
+          continue
+        }
         if (name === 'personaPreset') {
           if (draft !== baseValue.personaPreset && PRESET_OPTIONS.some(option => option.id === draft)) push(name, draft)
           continue
@@ -1190,6 +1344,9 @@ window.__ModuleLoader__.load({
           if (parsed.kind === 'invalid') { invalid = true; continue }
           const saved = typeof baseValue[name] === 'number' ? baseValue[name] : spec.def
           if (parsed.kind === 'clear') {
+            // Clearing an unset numeric field overrides nothing; any explicit
+            // stored value is reset (even one equal to the default, so the
+            // user override is dropped and the field re-inherits).
             if (typeof baseValue[name] === 'number') ops.push({ op: 'unset', path: [name] })
             continue
           }
@@ -1198,6 +1355,14 @@ window.__ModuleLoader__.load({
         }
         // text
         if (typeof draft !== 'string') continue
+        // Fixed choices: a value outside the allowed set blocks the save
+        // instead of writing something the Host schema would reject.
+        if (Array.isArray(spec.options) && spec.options.length > 0) {
+          const trimmedOption = draft.trim()
+          if (!spec.options.includes(trimmedOption)) { invalid = true; continue }
+          if (trimmedOption !== baseValue[name]) push(name, trimmedOption)
+          continue
+        }
         const saved = typeof baseValue[name] === 'string' && baseValue[name].length > 0 ? baseValue[name] : String(spec.def)
         const trimmed = draft.trim()
         if (spec.required === true && trimmed.length === 0) { invalid = true; continue }
@@ -1392,20 +1557,46 @@ window.__ModuleLoader__.load({
           props.locked ? h('span', { style: styles.lockedTag, title: props.lockedHint }, props.lockedLabel) : null),
         props.locked
           ? h('div', { style: styles.readOnlyValue, 'aria-label': props.label }, props.displayValue)
-          : h('input', {
-            id: props.id,
-            className: 'qq-supervisor-input',
-            type: 'text',
-            inputMode: props.numeric === true ? (props.decimal === true ? 'decimal' : 'numeric') : undefined,
-            value: props.text,
-            placeholder: props.placeholder ?? '',
-            disabled: props.disabled === true,
-            'aria-invalid': invalid ? true : undefined,
-            'aria-describedby': message ? messageId : undefined,
-            onChange: (event) => props.onEdit(event.target.value),
-            style: styles.compactInput,
-            spellCheck: false,
-          }),
+          : props.password === true
+            ? h('input', {
+              id: props.id,
+              className: 'qq-supervisor-input',
+              type: 'password',
+              autoComplete: 'new-password',
+              value: props.text,
+              placeholder: props.placeholder ?? '',
+              disabled: props.disabled === true,
+              'aria-invalid': invalid ? true : undefined,
+              'aria-describedby': message ? messageId : undefined,
+              onChange: (event) => props.onEdit(event.target.value),
+              style: styles.compactInput,
+              spellCheck: false,
+            })
+            : Array.isArray(props.options)
+              ? h('select', {
+                id: props.id,
+                className: 'qq-supervisor-input',
+                value: props.text,
+                disabled: props.disabled === true,
+                'aria-invalid': invalid ? true : undefined,
+                'aria-describedby': message ? messageId : undefined,
+                onChange: (event) => props.onEdit(event.target.value),
+                style: Object.assign({}, styles.compactInput, { maxWidth: '320px' }),
+              }, ...props.options.map(option => h('option', { key: option, value: option }, option)))
+              : h('input', {
+                id: props.id,
+                className: 'qq-supervisor-input',
+                type: 'text',
+                inputMode: props.numeric === true ? (props.decimal === true ? 'decimal' : 'numeric') : undefined,
+                value: props.text,
+                placeholder: props.placeholder ?? '',
+                disabled: props.disabled === true,
+                'aria-invalid': invalid ? true : undefined,
+                'aria-describedby': message ? messageId : undefined,
+                onChange: (event) => props.onEdit(event.target.value),
+                style: styles.compactInput,
+                spellCheck: false,
+              }),
         message ? h('p', { id: messageId, style: invalid ? styles.error : styles.hint }, message) : null,
         props.locked && props.hint ? h('p', { style: styles.hint }, props.hint) : null,
         props.onReset ? h('button', {
@@ -1894,6 +2085,53 @@ window.__ModuleLoader__.load({
       const id = `qq-supervisor-field-${name}`
       const savedValue = ctx.value[name]
       const canReset = editable && !ctx.busy && !ctx.dirty
+      const describeView = ctx.describeView ?? null
+      const secret = isSecretField(name, describeView)
+      const options = spec.type === 'text' && !secret ? fieldOptions(name, describeView) : null
+      // A secret field is write-only: the Host never returns the stored value,
+      // so the control always shows the draft (blank until the user types).
+      const secretSet = secret ? secretFieldSet(name, describeView) : null
+      if (secret) {
+        const configured = secretSet === true
+        const stateText = secretSet === null
+          ? ''
+          : t(configured ? 'apiEmbeddingKeySet' : 'apiEmbeddingKeyUnset')
+        const secretHint = secretSet === null
+          ? hint
+          : `${t(configured ? 'apiEmbeddingKeyHintSet' : 'apiEmbeddingKeyHintUnset')} ${hint}`
+        if (!editable) {
+          return h(ValueField, {
+            id,
+            label,
+            hint,
+            locked: true,
+            lockedLabel: t('fieldLocked'),
+            lockedHint: t('fieldLockedHint'),
+            displayValue: stateText || hint,
+            text: '',
+            onEdit: () => {},
+          })
+        }
+        const draft = typeof ctx.drafts[name] === 'string' ? ctx.drafts[name] : ''
+        return h('div', { style: styles.field },
+          h('div', { style: Object.assign({}, styles.row, { justifyContent: 'space-between' }) },
+            h('label', { htmlFor: id, style: styles.label }, label),
+            stateText ? h('span', { style: styles.lockedTag, title: hint }, stateText) : null),
+          h('input', {
+            id,
+            className: 'qq-supervisor-input',
+            type: 'password',
+            autoComplete: 'new-password',
+            value: draft,
+            placeholder: secretSet === true ? stateText : '',
+            disabled: ctx.busy,
+            'aria-describedby': `${id}-message`,
+            onChange: (event) => ctx.edit(name, event.target.value),
+            style: styles.compactInput,
+            spellCheck: false,
+          }),
+          h('p', { id: `${id}-message`, style: styles.hint }, secretHint))
+      }
       const resetProps = editable
         ? {
           onReset: () => ctx.resetField(name),
@@ -1975,11 +2213,15 @@ window.__ModuleLoader__.load({
       if (spec.type === 'text' && spec.required === true && typeof ctx.drafts[name] === 'string' && text.trim().length === 0) {
         invalidReason = t('stickerDirEmpty')
       }
+      if (options !== null && typeof ctx.drafts[name] === 'string' && !options.includes(text.trim())) {
+        invalidReason = t('invalidOption')
+      }
       return h(ValueField, {
         id,
         label,
         hint,
         text,
+        options: options !== null ? options : undefined,
         numeric: spec.type === 'number',
         decimal: spec.type === 'number' && spec.integer !== true,
         placeholder: String(spec.def),
@@ -2302,6 +2544,7 @@ window.__ModuleLoader__.load({
       const { ctx, setup } = props
       const t = ctx.t
       const [pathsOpen, setPathsOpen] = React.useState(false)
+      const [apiOpen, setApiOpen] = React.useState(false)
       const payload = setup.phase === 'ready' || setup.phase === 'refreshing' ? setup.payload : null
       const galleryDir = payload && typeof payload.memeGalleryDir === 'string'
         ? payload.memeGalleryDir
@@ -2340,7 +2583,21 @@ window.__ModuleLoader__.load({
           h(BoundField, { name: 'memoryEmbeddingModelDir', ctx }),
           h(BoundField, { name: 'stickerEmbeddingModelDir', ctx }),
           h(BoundField, { name: 'stickerEmbeddingPython', ctx }),
-          h(BoundField, { name: 'stickerEmbeddingIndexFile', ctx }))))
+          h(BoundField, { name: 'stickerEmbeddingIndexFile', ctx }))),
+        h(FoldSection, {
+          id: 'qq-supervisor-api-embedding',
+          title: t('apiEmbeddingGroup'),
+          open: apiOpen,
+          onToggle: setApiOpen,
+          notice: h('p', { style: styles.warning, role: 'note' }, t('apiEmbeddingWarning')),
+        },
+        h('div', { style: { display: 'flex', flexDirection: 'column', gap: '14px' } },
+          h(BoundField, { name: 'apiEmbeddingEnabled', ctx }),
+          h(BoundField, { name: 'apiEmbeddingFormat', ctx }),
+          h(BoundField, { name: 'apiEmbeddingBaseUrl', ctx }),
+          h(BoundField, { name: 'apiEmbeddingModel', ctx }),
+          h(BoundField, { name: 'apiEmbeddingKey', ctx })),
+        h(FieldGrid, { names: ['apiEmbeddingDimensions', 'apiEmbeddingTimeoutMs', 'apiEmbeddingBatchSize'], ctx })))
     }
 
     /** Connection tab: strictly read-only; never enters form.mutate ops. */
@@ -2549,6 +2806,7 @@ window.__ModuleLoader__.load({
         dirty: Object.keys(draftsByTab[tabId] || {}).length > 0,
         drafts: draftsByTab[tabId] || {},
         liveFields: live.fields,
+        describeView: describeSnapshot !== null && typeof describeSnapshot === 'object' ? describeSnapshot.view : null,
         edit: (name, next) => editIn(tabId, name, next),
         resetField: (name) => resetFieldIn(tabId, name),
         save: () => onSaveIn(tabId),
@@ -2693,6 +2951,9 @@ window.__ModuleLoader__.load({
         fillParams,
         planTabOps,
         deriveGuideSteps,
+        isSecretField,
+        secretFieldSet,
+        fieldOptions,
       },
     }
     return module.exports

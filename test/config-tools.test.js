@@ -221,6 +221,9 @@ const VOLATILE_INT_FIELDS = [
   ['autoMemeRecallTopK', 1, 5],
   ['autoMemeRecallMaxChars', 400, 4_000],
   ['autoMemeRecallTimeoutMs', 200, 60_000],
+  ['apiEmbeddingDimensions', 0, 4_096],
+  ['apiEmbeddingTimeoutMs', 1_000, 120_000],
+  ['apiEmbeddingBatchSize', 1, 2_048],
   ['actionTimeoutMs', 500, 300_000],
 ]
 const VOLATILE_FLOAT_FIELDS = [
@@ -286,10 +289,10 @@ test('extended numeric settings are volatile clamped fields with live holders', 
 
 test('extended boolean settings are volatile with their documented semantics', () => {
   const validated = Config({})
-  for (const key of [...VOLATILE_BOOL_FIELDS, 'mediaDownloadAmbient']) {
+  for (const key of [...VOLATILE_BOOL_FIELDS, 'mediaDownloadAmbient', 'apiEmbeddingEnabled']) {
     assert.equal(Config.dict[key].meta.volatile, true, `${key} is volatile`)
     assert.equal(typeof validated[key].get, 'function', `${key} validates to a holder`)
-    const strictTrue = key === 'mediaDownloadAmbient'
+    const strictTrue = key === 'mediaDownloadAmbient' || key === 'apiEmbeddingEnabled'
     let value = Config.dict[key].meta.default
     const live = resolveConfig({ [key]: { get: () => value } })
     assert.equal(live[key], value, `${key} reads the holder`)
@@ -400,6 +403,83 @@ test('transport/link/archive-location settings stay non-volatile (baked)', () =>
   ]) {
     assert.notEqual(Config.dict[key].meta.volatile, true, `${key} must stay baked`)
   }
+})
+
+test('API embedding settings are volatile, secret-marked and read live', () => {
+  const validated = Config({})
+  for (const key of [
+    'apiEmbeddingEnabled', 'apiEmbeddingFormat', 'apiEmbeddingBaseUrl', 'apiEmbeddingModel',
+    'apiEmbeddingKey', 'apiEmbeddingDimensions', 'apiEmbeddingTimeoutMs', 'apiEmbeddingBatchSize',
+  ]) {
+    assert.equal(Config.dict[key].meta.volatile, true, `${key} is volatile`)
+    assert.equal(typeof validated[key].get, 'function', `${key} validates to a live holder`)
+  }
+  // Key: secret role, never a non-empty default; plaintext is resolved on read
+  // for the in-process embedder while the settings surface masks it.
+  assert.equal(Config.dict.apiEmbeddingKey.meta.role, 'secret')
+  assert.equal(Config.dict.apiEmbeddingKey.meta.default, '')
+  assert.equal(Config.dict.apiEmbeddingKey.meta.volatile, true)
+  assert.equal(resolveConfig({}).apiEmbeddingKey, '')
+  let key = '  sk-live-value  '
+  const live = resolveConfig({ apiEmbeddingKey: { get: () => key } })
+  assert.equal(live.apiEmbeddingKey, 'sk-live-value', 'resolved config exposes the plaintext key for the embedder')
+  key = ''
+  assert.equal(live.apiEmbeddingKey, '', 'key re-reads the live holder')
+
+  // Defaults: disabled, openai format, no endpoint/model, dims 0 (provider default), 30s, batch 16.
+  const defaults = resolveConfig({})
+  assert.equal(defaults.apiEmbeddingEnabled, false)
+  assert.equal(defaults.apiEmbeddingFormat, 'openai')
+  assert.equal(defaults.apiEmbeddingBaseUrl, '')
+  assert.equal(defaults.apiEmbeddingModel, '')
+  assert.equal(defaults.apiEmbeddingDimensions, 0)
+  assert.equal(defaults.apiEmbeddingTimeoutMs, 30_000)
+  assert.equal(defaults.apiEmbeddingBatchSize, 16)
+  assert.equal(Config.dict.apiEmbeddingFormat.meta.default, 'openai')
+
+  // Live switches: enabled is strict-true, format is normalized to the two wire formats,
+  // base URL/model are trimmed, numbers clamp to the documented ranges.
+  let enabled = false
+  let format = 'dashscope'
+  let baseUrl = '  https://example.test/v1  '
+  let model = '  text-embedding-3-small  '
+  let dimensions = 512
+  let timeoutMs = 60_000
+  let batchSize = 4
+  const liveAll = resolveConfig({
+    apiEmbeddingEnabled: { get: () => enabled },
+    apiEmbeddingFormat: { get: () => format },
+    apiEmbeddingBaseUrl: { get: () => baseUrl },
+    apiEmbeddingModel: { get: () => model },
+    apiEmbeddingDimensions: { get: () => dimensions },
+    apiEmbeddingTimeoutMs: { get: () => timeoutMs },
+    apiEmbeddingBatchSize: { get: () => batchSize },
+  })
+  assert.equal(liveAll.apiEmbeddingEnabled, false)
+  enabled = 'yes'
+  assert.equal(liveAll.apiEmbeddingEnabled, false, 'non-boolean truthy is not enabled')
+  enabled = true
+  assert.equal(liveAll.apiEmbeddingEnabled, true)
+  assert.equal(liveAll.apiEmbeddingFormat, 'dashscope')
+  format = 'openai'
+  assert.equal(liveAll.apiEmbeddingFormat, 'openai')
+  format = 'unsupported'
+  assert.equal(liveAll.apiEmbeddingFormat, 'openai', 'unknown format falls back to openai')
+  assert.equal(liveAll.apiEmbeddingBaseUrl, 'https://example.test/v1')
+  assert.equal(liveAll.apiEmbeddingModel, 'text-embedding-3-small')
+  assert.equal(liveAll.apiEmbeddingDimensions, 512)
+  dimensions = 9_999
+  assert.equal(liveAll.apiEmbeddingDimensions, 4_096, 'dimensions clamp high')
+  dimensions = -3
+  assert.equal(liveAll.apiEmbeddingDimensions, 0, 'dimensions clamp low')
+  timeoutMs = 10
+  assert.equal(liveAll.apiEmbeddingTimeoutMs, 1_000, 'timeout clamps low')
+  timeoutMs = 999_999
+  assert.equal(liveAll.apiEmbeddingTimeoutMs, 120_000, 'timeout clamps high')
+  batchSize = 0
+  assert.equal(liveAll.apiEmbeddingBatchSize, 1, 'batch size clamps low')
+  batchSize = 99_999
+  assert.equal(liveAll.apiEmbeddingBatchSize, 2_048, 'batch size clamps high')
 })
 
 test('buildTools returns every supervisor tool with valid raw definitions', () => {

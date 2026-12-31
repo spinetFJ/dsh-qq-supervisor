@@ -135,7 +135,12 @@ export class MemeGallery {
     this.metadataFile = path.join(this.directory, 'gallery.json')
     this.vectorIndexFile = path.join(this.directory, 'meme-vector-index.json')
     this.embedder = options.embedder
-    this.modelDir = path.resolve(options.modelDir)
+    // Remote embedding providers report meta.dir as a canonical http(s) URL;
+    // keep it verbatim so the persisted vector index distinguishes endpoints
+    // and never rewrites a URL into a local filesystem path.
+    this.modelDir = typeof options.modelDir === 'string' && /^[a-z][a-z0-9+.-]*:\/\//i.test(options.modelDir)
+      ? options.modelDir
+      : path.resolve(options.modelDir)
     this.modelId = options.modelId ?? MEME_GALLERY_MODEL_ID
     this.log = options.log
     this.state = undefined

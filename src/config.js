@@ -55,6 +55,14 @@ export const DEFAULT_CONFIG = {
   memoryPromptMaxBytes: 8_192,
   memoryMaxBytes: 262_144,
   memoryEmbeddingModelDir: 'E:/models/qq-memory-embedding',
+  apiEmbeddingEnabled: false,
+  apiEmbeddingFormat: 'openai',
+  apiEmbeddingBaseUrl: '',
+  apiEmbeddingModel: '',
+  apiEmbeddingKey: '',
+  apiEmbeddingDimensions: 0,
+  apiEmbeddingTimeoutMs: 30_000,
+  apiEmbeddingBatchSize: 16,
   sendRecallTimeoutMs: 30_000,
   sendRecallMemoryReasoningMinSimilarity: 0.67,
   sendRecallMemoryTextMinSimilarity: 0.66,
@@ -191,6 +199,22 @@ export const Config = z.object({
     .description('Maximum size in bytes of MEMORY.md accepted by memory tools and workspace edits. Volatile: settings changes apply without reload. This does not control the system-prompt memory section (memoryPromptMaxBytes/memoryPrompt) or automatic recall budgets.'),
   memoryEmbeddingModelDir: z.string().default(DEFAULT_CONFIG.memoryEmbeddingModelDir).volatile()
     .description('Local directory of the quantized ONNX embedding model shared by qq_memory semantic search and the chat-archive semantic index. Must already exist with config.json, tokenizer.json and onnx/model_quantized.onnx; nothing is downloaded at runtime and no cloud embedding is used. Relative paths resolve inside the supervisor workspace. The Transformers.js cache is placed at <parent>/cache/huggingface/transformers. Volatile: applies without reload.'),
+  apiEmbeddingEnabled: z.boolean().default(DEFAULT_CONFIG.apiEmbeddingEnabled).volatile()
+    .description('Use a remote embedding API (OpenAI-compatible or DashScope) instead of local models for memory search, history semantics, send-recall and sticker/meme vectors. Requires format, baseUrl, model and key; incomplete configuration fails open to the local models. Volatile: switching rebuilds the derived indexes without reload.'),
+  apiEmbeddingFormat: z.union(['openai', 'dashscope']).default(DEFAULT_CONFIG.apiEmbeddingFormat).volatile()
+    .description('Remote embedding wire format: "openai" (POST <baseUrl>/embeddings, OpenAI-compatible) or "dashscope" (DashScope multimodal text/image embedding). Volatile: applies without reload.'),
+  apiEmbeddingBaseUrl: z.string().default(DEFAULT_CONFIG.apiEmbeddingBaseUrl).volatile()
+    .description('Remote embedding base URL (absolute http/https URL, for example https://api.openai.com/v1 or a compatible proxy). Empty disables the API. The API key is never part of this URL. Volatile: applies without reload.'),
+  apiEmbeddingModel: z.string().default(DEFAULT_CONFIG.apiEmbeddingModel).volatile()
+    .description('Remote embedding model id (for example text-embedding-3-small or qwen3-vl-embedding). Empty disables the API. Changing it rebuilds derived indexes. Volatile: applies without reload.'),
+  apiEmbeddingKey: z.string().default(DEFAULT_CONFIG.apiEmbeddingKey).volatile().role('secret')
+    .description('API key for the remote embedding endpoint, sent only as an Authorization: Bearer header. Empty disables the API. Volatile: applies without reload; the settings view shows it masked.'),
+  apiEmbeddingDimensions: z.number().step(1).min(0).max(4096).default(DEFAULT_CONFIG.apiEmbeddingDimensions).volatile()
+    .description('Requested embedding dimensions; 0 uses the provider/model default. Changing it rebuilds derived indexes. Volatile: applies without reload.'),
+  apiEmbeddingTimeoutMs: z.number().step(1).min(1_000).max(120_000).default(DEFAULT_CONFIG.apiEmbeddingTimeoutMs).volatile()
+    .description('Timeout in milliseconds for one remote embedding request batch. Volatile: applies without reload.'),
+  apiEmbeddingBatchSize: z.number().step(1).min(1).max(2_048).default(DEFAULT_CONFIG.apiEmbeddingBatchSize).volatile()
+    .description('Maximum number of inputs sent in one remote embedding request. Volatile: applies without reload.'),
   sendRecallTimeoutMs: z.number().step(100).min(200).max(120_000).default(DEFAULT_CONFIG.sendRecallTimeoutMs).volatile()
     .description('Total wait budget for one pre-send thought-side memory recall (default 30000 ms; enough to wait through the shared sticker/VL model prewarm on the RTX 5060). Timeout/failure still fail open and let the original send through. Volatile: applies without reload.'),
   sendRecallMemoryReasoningMinSimilarity: z.number().min(0).max(1).default(DEFAULT_CONFIG.sendRecallMemoryReasoningMinSimilarity).volatile()
@@ -363,6 +387,14 @@ export function resolveConfig(input) {
     memoryPromptMaxBytes: Number(get('memoryPromptMaxBytes', defaults.memoryPromptMaxBytes)),
     memoryMaxBytes: Number(get('memoryMaxBytes', defaults.memoryMaxBytes)),
     memoryEmbeddingModelDir: String(get('memoryEmbeddingModelDir', defaults.memoryEmbeddingModelDir) ?? '').trim() || defaults.memoryEmbeddingModelDir,
+    apiEmbeddingEnabled: get('apiEmbeddingEnabled', defaults.apiEmbeddingEnabled) === true,
+    apiEmbeddingFormat: get('apiEmbeddingFormat', defaults.apiEmbeddingFormat) === 'dashscope' ? 'dashscope' : 'openai',
+    apiEmbeddingBaseUrl: String(get('apiEmbeddingBaseUrl', defaults.apiEmbeddingBaseUrl) ?? '').trim(),
+    apiEmbeddingModel: String(get('apiEmbeddingModel', defaults.apiEmbeddingModel) ?? '').trim(),
+    apiEmbeddingKey: String(get('apiEmbeddingKey', defaults.apiEmbeddingKey) ?? '').trim(),
+    apiEmbeddingDimensions: Number(get('apiEmbeddingDimensions', defaults.apiEmbeddingDimensions)),
+    apiEmbeddingTimeoutMs: Number(get('apiEmbeddingTimeoutMs', defaults.apiEmbeddingTimeoutMs)),
+    apiEmbeddingBatchSize: Number(get('apiEmbeddingBatchSize', defaults.apiEmbeddingBatchSize)),
     sendRecallTimeoutMs: Number(get('sendRecallTimeoutMs', defaults.sendRecallTimeoutMs)),
     sendRecallMemoryReasoningMinSimilarity: Number(get('sendRecallMemoryReasoningMinSimilarity', defaults.sendRecallMemoryReasoningMinSimilarity)),
     sendRecallMemoryTextMinSimilarity: Number(get('sendRecallMemoryTextMinSimilarity', defaults.sendRecallMemoryTextMinSimilarity)),
@@ -597,6 +629,9 @@ export function resolveConfig(input) {
     ['autoMemeRecallTopK', 1, 5],
     ['autoMemeRecallMaxChars', 400, 4_000],
     ['autoMemeRecallTimeoutMs', 200, 60_000],
+    ['apiEmbeddingDimensions', 0, 4_096],
+    ['apiEmbeddingTimeoutMs', 1_000, 120_000],
+    ['apiEmbeddingBatchSize', 1, 2_048],
     ['actionTimeoutMs', 500, 300_000],
   ]) liveInt(key, min, max)
   for (const [key, min, max] of [
@@ -625,10 +660,22 @@ export function resolveConfig(input) {
     'stickerEmbeddingEnabled',
     'sessionCompletionNotify',
   ]) liveBool(key)
+  liveBool('apiEmbeddingEnabled', true)
   liveBool('mediaDownloadAmbient', true)
   liveTrimmedString('localDocsDir', true)
   liveTrimmedString('slangFile')
   liveTrimmedString('memoryEmbeddingModelDir', true)
+  liveTrimmedString('apiEmbeddingBaseUrl')
+  liveTrimmedString('apiEmbeddingModel')
+  liveTrimmedString('apiEmbeddingKey')
+  Object.defineProperty(resolved, 'apiEmbeddingFormat', {
+    enumerable: true,
+    configurable: true,
+    get: () => (liveValue('apiEmbeddingFormat') === 'dashscope' ? 'dashscope' : 'openai'),
+    set: value => {
+      Object.defineProperty(resolved, 'apiEmbeddingFormat', { enumerable: true, configurable: true, writable: true, value })
+    },
+  })
   liveTrimmedString('stickerEmbeddingModelDir', true)
   liveTrimmedString('stickerEmbeddingPython', true)
   liveTrimmedString('stickerEmbeddingIndexFile', true)
