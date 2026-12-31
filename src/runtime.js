@@ -1191,24 +1191,30 @@ export class QQSupervisorRuntime {
 
     if (normalized.addressed) {
       let wakeRecord = normalized
-      if (poke === null && normalized.chatKey.startsWith('group:')) {
-        let preceding = []
-        await this.domain.table('buffer').update(BUFFER_KEY, current => {
-          const items = Array.isArray(current?.items) ? current.items : []
-          const selected = takeGroupMentionContext(items, {
-            chatKey: normalized.chatKey,
-            referenceMs: normalized.timeMs,
-            excludeMessageId: normalized.messageId,
+      if (normalized.chatKey.startsWith('group:')) {
+        // Group @ and group pokes both fold the chat's waiting unread context
+        // into the wake. Build the body inside the atomic buffer update so a
+        // failure leaves the buffer untouched and degrades to a bare wake.
+        try {
+          let foldedText = null
+          await this.domain.table('buffer').update(BUFFER_KEY, current => {
+            const items = Array.isArray(current?.items) ? current.items : []
+            const selected = takeGroupMentionContext(items, {
+              chatKey: normalized.chatKey,
+              referenceMs: normalized.timeMs,
+              excludeMessageId: normalized.messageId,
+            })
+            foldedText = buildGroupMentionBody(normalized, selected.preceding, {
+              selfId,
+              selfName: this.client?.selfName,
+              trigger: poke === null ? 'mention' : 'poke',
+            })
+            return { ...(current ?? {}), items: selected.remaining }
           })
-          preceding = selected.preceding
-          return { ...(current ?? {}), items: selected.remaining }
-        })
-        wakeRecord = {
-          ...normalized,
-          text: buildGroupMentionBody(normalized, preceding, {
-            selfId,
-            selfName: this.client?.selfName,
-          }),
+          if (foldedText !== null) wakeRecord = { ...normalized, text: foldedText }
+        } catch (error) {
+          this.log('warn', `could not fold group unread context into ${normalized.chatKey} wake: ${String(error?.message ?? error)}`)
+          wakeRecord = normalized
         }
       }
       const relatedReactions = await this.pendingReactionsForChats([wakeRecord.chatKey])

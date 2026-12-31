@@ -10,6 +10,9 @@
  *   小红：再一条
  *   @铃：这次 @ 的内容
  *
+ * 群戳一戳复用同一未读折叠，正文用 poke 措辞（标题"有人戳了戳你"，当前行
+ * 原样保留 [戳一戳] 文本，前文行与 @ 相同）。
+ *
  * Only messages still waiting in the buffer are eligible. A message already
  * sent in a digest, an earlier mention, or another wake is no longer in the
  * buffer, so it is never shown twice. Selected messages are removed from the
@@ -95,24 +98,36 @@ function stripLeadingSelfMention(text, selfId, selfName) {
 }
 
 /**
- * Build the raw, still-untrusted body text for a group mention wake.
+ * Build the raw, still-untrusted body text for a group mention or poke wake.
  * `buildMessageEnvelope` escapes the returned body as one text block.
+ *
+ * `options.trigger` selects the wording: `'mention'` (default) keeps the
+ * `有人@你` / `@铃：…` format and strips a leading self mention; `'poke'`
+ * uses the `有人戳了戳你` header, keeps the current `record.text` (the
+ * `[戳一戳] …` placeholder or custom action wording) verbatim without
+ * stripping or adding an `@` prefix. Preceding lines are identical in both
+ * modes.
  *
  * @param {any} record current addressed message
  * @param {any[]} preceding previous un-delivered same-group messages
- * @param {{ selfId?: string | number, selfName?: string }} [options]
+ * @param {{ selfId?: string | number, selfName?: string, trigger?: 'mention' | 'poke' }} [options]
  * @returns {string}
  */
 export function buildGroupMentionBody(record, preceding = [], options = {}) {
   const selfId = options.selfId === undefined || options.selfId === null ? '' : String(options.selfId).trim()
   const selfName = typeof options.selfName === 'string' ? options.selfName.trim() : ''
   const selfLabel = selfName || selfId || '你'
-  const lines = ['有人@你']
+  const isPoke = options.trigger === 'poke'
+  const lines = [isPoke ? '有人戳了戳你' : '有人@你']
   for (const item of Array.isArray(preceding) ? preceding : []) {
     lines.push(`${senderLabel(item)}：${String(item?.text ?? '')}`)
   }
   const raw = String(record?.text ?? '')
-  const current = stripLeadingSelfMention(raw, selfId, selfName)
-  lines.push(`@${selfLabel}：${current.length > 0 ? current : raw}`)
+  if (isPoke) {
+    lines.push(raw)
+  } else {
+    const current = stripLeadingSelfMention(raw, selfId, selfName)
+    lines.push(`@${selfLabel}：${current.length > 0 ? current : raw}`)
+  }
   return lines.join('\n')
 }

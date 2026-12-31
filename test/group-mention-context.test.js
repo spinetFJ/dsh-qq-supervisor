@@ -160,6 +160,70 @@ test('group mention body follows the 有人@你 / name：text / @铃：text form
   assert.equal(noPrior, '有人@你\n@铃：只@一下')
 })
 
+test('group poke body uses the poke wording, keeps the current [戳一戳] line verbatim, and keeps mention as the default', () => {
+  const preceding = [
+    { senderId: '20001', senderName: '小明', text: '第一句' },
+    { senderId: '20002', senderName: '', text: '第二句' },
+  ]
+  const poke = buildGroupMentionBody(
+    { senderId: '30003', senderName: '阿三', text: '[戳一戳] 对方戳了戳你' },
+    preceding,
+    { selfId: SELF, selfName: '铃', trigger: 'poke' },
+  )
+  assert.equal(poke, [
+    '有人戳了戳你',
+    '小明：第一句',
+    '20002：第二句',
+    '[戳一戳] 对方戳了戳你',
+  ].join('\n'))
+  assert.ok(!poke.includes('有人@你'))
+  assert.ok(!poke.includes(`@${'铃'}：`), 'poke mode never adds an @ prefix')
+  assert.ok(!poke.includes(`@${SELF}：`), 'poke mode never adds an @ prefix')
+
+  const noPriorPoke = buildGroupMentionBody(
+    { senderId: '30003', senderName: '阿三', text: '[戳一戳] 对方戳了戳你' },
+    [],
+    { selfId: SELF, selfName: '铃', trigger: 'poke' },
+  )
+  assert.equal(noPriorPoke, '有人戳了戳你\n[戳一戳] 对方戳了戳你')
+
+  const customPoke = buildGroupMentionBody(
+    { senderId: '30003', senderName: '阿三', text: '[戳一戳] 揉了揉铃的尾巴' },
+    [],
+    { selfId: SELF, selfName: '铃', trigger: 'poke' },
+  )
+  assert.equal(customPoke, '有人戳了戳你\n[戳一戳] 揉了揉铃的尾巴')
+
+  // Poke mode keeps a leading @ in the current text verbatim: no stripping.
+  const atTextPoke = buildGroupMentionBody(
+    { senderId: '30003', senderName: '阿三', text: `@铃 在吗` },
+    [],
+    { selfId: SELF, selfName: '铃', trigger: 'poke' },
+  )
+  assert.equal(atTextPoke, '有人戳了戳你\n@铃 在吗')
+
+  const defaultTrigger = buildGroupMentionBody(
+    { senderId: '30003', senderName: '阿三', text: `@${SELF} 在吗，看看这个` },
+    preceding,
+    { selfId: SELF, selfName: '铃' },
+  )
+  assert.equal(defaultTrigger, [
+    '有人@你',
+    '小明：第一句',
+    '20002：第二句',
+    '@铃：在吗，看看这个',
+  ].join('\n'))
+  assert.equal(
+    buildGroupMentionBody(
+      { senderId: '30003', senderName: '阿三', text: `@${SELF} 在吗，看看这个` },
+      preceding,
+      { selfId: SELF, selfName: '铃', trigger: 'mention' },
+    ),
+    defaultTrigger,
+    'explicit trigger:mention is identical to the default',
+  )
+})
+
 test('a group @ wakes with recent same-group context, removes it from buffer, and never repeats already-woken messages', async () => {
   const runtime = makeRuntime()
   await seed(runtime)
