@@ -1,6 +1,6 @@
 {
   "name": "dsh-qq-supervisor",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "OneBot 11 QQ supervisor plugin for DeepSeek Harness: one persistent control session that manages DSH sessions from QQ (NapCat compatible).",
   "license": "MIT",
   "author": "Q-dsh contributors",
