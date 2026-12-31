@@ -66,10 +66,10 @@ test/helpers/harness.js   共享测试脚手架（fakeDomain/makeFakeCtx/makeFak
 ## 7. 已知债务 / Backlog
 
 - [x] runtime.js 拆分（已完成：分步提取出独立服务到 src/services/，runtime.js 只剩编排/生命周期/入站分发/回合记账/persona/历史查询面；每步定向+金丝雀测试背书）。
-- [ ] DSH 0.4 升级适配：engines 范围、workspaceMainDirectory 多环境、forkSession origin、compaction minSummaryTokens 预算复查（升级决策后才做）。
-- [ ] 设置前端改造（client.js 设置面板）：可设置项少、操作不便；待排期。
-- [ ] agents.createFromData 的 `mode:"create"` 在 0.4 被忽略（低风险清理）。
-- [ ] schedule_create target 文案按 0.4 的 workspaceId 语义同步。
+- [x] DSH 0.4 升级适配（已完成：engines `^0.4.0-rc.1`、workspaceMainDirectory 多环境、forkSession origin、compaction 守卫与 `ctx.get` 安全取值。0.4.0-rc.1 实跑验证；0.4.0-rc.2 经升级指南与 rc.1→rc.2 diff 核对无需改动，semver 实测 engines 覆盖 rc.2）。
+- [x] 设置前端改造（已完成：client.js 九标签设置控制台 + 83 个 volatile 字段 + 首次安装引导）。
+- [x] agents.createFromData 的 `mode:"create"` 清理（已完成：0.4 不再传 mode）。
+- [x] schedule_create target 文案按 0.4 的 workspaceId 语义同步（已完成）。
 
 ## 8. 新功能落位速查
 

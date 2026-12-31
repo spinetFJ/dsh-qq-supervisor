@@ -22,7 +22,7 @@ node --input-type=module -e "import('./index.js').then(m => console.log(m.name, 
 
 ## 要求
 
-- DSH `^0.4.0-rc.1`（以 `package.json` 的 `engines.dsh` 为准）。
+- DSH `^0.4.0-rc.1`（已验证兼容 0.4.0-rc.1 / 0.4.0-rc.2；以 `package.json` 的 `engines.dsh` 为准）。
 - Node `>=22.13`（使用内置 `node:sqlite`）。
 - pnpm（lockfile v9；DSH 运行时自带的 pnpm 可读取此锁文件）。
 - 运行依赖见 `package.json` / `pnpm-lock.yaml`（`ws`、`zod`、`@deepseek-ai/schemastery`）；分发时不含 `node_modules`。

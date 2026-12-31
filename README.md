@@ -61,7 +61,7 @@ OneBot 11 QQ supervisor plugin for [DeepSeek Harness](https://github.com/deepsee
 
 ## 安装
 
-要求：**DSH `^0.4.0-rc.1`**、Node `>=22.13`（使用内置 `node:sqlite`）、pnpm。主要验证平台为 Windows（PowerShell 工具）；其它平台请先确认 DSH 的 Shell 等服务可用。
+要求：**DSH `^0.4.0-rc.1`**（已验证兼容 0.4.0-rc.1 / 0.4.0-rc.2）、Node `>=22.13`（使用内置 `node:sqlite`）、pnpm。主要验证平台为 Windows（PowerShell 工具）；其它平台请先确认 DSH 的 Shell 等服务可用。
 
 - **git 远程（推荐，agent 可直接安装）**：在 DSH agent 里调用
   ```text

@@ -7,7 +7,7 @@
 - **它不是独立应用**，而是 DeepSeek Harness（DSH）的本地 Host 插件 + 一个 `QQ 总控` agent preset。DSH 启动/加载插件后，插件通过 OneBot 11 连到 NapCat，创建/维护一个持久的 QQ 总控 session，并给这个 session 注册 `qq_*` / `dsh_*` 工具。
 - 本仓库/分发包是**插件源码**，不是运行数据目录。放到任何持久目录都可以，路径不要频繁变动；DSH 可能以本地链接方式引用这个目录。
 - **没有编译/打包步骤**：`index.js`（Host 入口）、`client.js`（设置页浏览器入口）和 `src/` 是纯 ESM 源码，直接就是可运行产物；没有 TypeScript 构建或 `dist/`。
-- 主要验证平台为 **Windows**（DSH Desktop）。`package.json` 要求 Node `>=22.13`、DSH `^0.4.0-rc.1`（以 engines 为准）。非 Windows 平台请先确认 DSH 的 Shell 等服务可用。
+- 主要验证平台为 **Windows**（DSH Desktop）。`package.json` 要求 Node `>=22.13`、DSH `^0.4.0-rc.1`（已验证兼容 0.4.0-rc.1 / 0.4.0-rc.2，以 engines 为准）。非 Windows 平台请先确认 DSH 的 Shell 等服务可用。
 - **必须先配置自己的主人 QQ**，分发包里故意不带。见第 4 节。首次启动若缺这个配置会直接报错。
 - 不要把真实的 QQ token、API key、profile 配置、聊天归档、`MEMORY.md` 或别人的 QQ 号放进分发包。
 
@@ -104,7 +104,7 @@ DSH 的本地包在 profile 中登记，DSH Desktop（如 `desktop` profile）�
 
 | 项目 | 要求/说明 |
 |---|---|
-| DSH | `package.json` engines 写 `^0.4.0-rc.1`。依赖 Cordis Host 服务、agent preset 和原生插件工具注册接口；升级 DSH 后先重读 README/测试，不要默认兼容 |
+| DSH | `package.json` engines 写 `^0.4.0-rc.1`（semver 覆盖 0.4.0-rc.1 / rc.2，均已验证兼容）。依赖 Cordis Host 服务、agent preset 和原生插件工具注册接口；升级到更新的大版本后先重读 README/测试，不要默认兼容 |
 | Node | `>=22.13`；归档使用内置 `node:sqlite`。DSH 运行时自带的 Node 满足要求 |
 | 包管理器 | pnpm（lockfile v9）。DSH 运行时自带的 pnpm 可读取本锁文件；也可用本地 pnpm 9+ |
 | 运行依赖 | `ws@8.23.4`、`zod@4.6.7`、`@deepseek-ai/schemastery@3.20.1`（及传递的 `@deepseek-ai/cosmokit`、`@standard-schema/spec`）；全部来自公开 npm，见 `pnpm-lock.yaml` |
