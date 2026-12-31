@@ -66,6 +66,7 @@ import { LocalDocsIndex } from './local-docs.js'
 import { installSupervisorSelfReloadGuard } from './safe-reload.js'
 import { reasoningTextFromMessage } from './send-semantic-query.js'
 import { SendRecallService } from './send-recall.js'
+import { recallChunkKey } from './memory-auto-recall.js'
 import { SendRecallStream } from './send-recall-stream.js'
 import { installQqCompactionGuard } from './compaction-persona.js'
 import {
@@ -193,6 +194,11 @@ export class QQSupervisorRuntime {
     this.offSessionEvent = undefined
     this.sendRecall = undefined
     this.sendRecallStream = undefined
+    // Cross-mechanism recall dedupe: keys of the memory chunks injected into
+    // the current turn's context by the automatic wake recall. Cleared at the
+    // start of every wake and after stop()/turn tracking resets, and read by
+    // the pre-send thought recall through the getter/registrar passed below.
+    this.recalledMemoryKeys = new Set()
     this.offCompactionGuard = undefined
     // Live-config side-effect bookkeeping (see syncVolatileConfig): the last
     // applied snapshot keeps unrelated volatile updates from re-arming
@@ -353,6 +359,11 @@ export class QQSupervisorRuntime {
       memoryTextMinSimilarity: this.config.sendRecallMemoryTextMinSimilarity,
       slangReasoningMinSimilarity: this.config.sendRecallSlangReasoningMinSimilarity,
       slangTextMinSimilarity: this.config.sendRecallSlangTextMinSimilarity,
+      // The pre-send recall shares the turn's already-injected memory keys
+      // with the automatic wake recall (runtime owns the Set; services never
+      // import each other).
+      getRecalledKeys: () => this.getRecalledMemoryKeys(),
+      onRecalledKeys: hits => this.markRecalledMemoryHits(hits),
       log: (level, message) => this.log(level, message),
     })
     this.sendRecallStream = new SendRecallStream({
@@ -501,6 +512,7 @@ export class QQSupervisorRuntime {
     this.currentQqTurn = undefined
     this.currentSupervisorStep = undefined
     this.currentStepReasoning = undefined
+    this.clearRecalledMemoryKeys()
     this.offVolatileUpdate = undefined
     this.offWorkspaceRoute = undefined
     this.offToolGuard = undefined
@@ -757,6 +769,7 @@ export class QQSupervisorRuntime {
     this.currentQqTurn = undefined
     this.currentSupervisorStep = undefined
     this.currentStepReasoning = undefined
+    this.clearRecalledMemoryKeys()
   }
 
   #newQqTurnState(turn) {
@@ -1443,6 +1456,9 @@ export class QQSupervisorRuntime {
           this.currentInboundText = item.text
         }
         this.trackedPrompts.set(item.id, item.kind === 'reminder' ? 'reminder' : 'normal')
+        // A new wake starts a fresh turn context: the automatic recall below
+        // re-registers whatever memory chunks it actually injects.
+        this.clearRecalledMemoryKeys()
         const [autoMemoryRecall, autoHistoryRecall, autoMemeRecall] = await Promise.all([
           this.autoMemoryRecallForItem(item),
           this.autoHistoryRecallForItem(item),
@@ -2815,6 +2831,40 @@ export class QQSupervisorRuntime {
 
   /** Per-wake automatic meme recall bridge for the inbox pump; implementation lives in AutoRecallService. */
   async autoMemeRecallForItem(item) { return await this.autoRecallService.autoMemeRecallForItem(item) }
+
+  /**
+   * Register memory chunk keys that were injected into the current turn's
+   * context by the automatic wake recall. The pre-send thought recall reads
+   * this set to skip chunks already present in the same turn. Best-effort:
+   * failures are swallowed so recall bookkeeping never blocks a prompt.
+   * @param {any[]} hits
+   */
+  markRecalledMemoryHits(hits) {
+    try {
+      const set = this.recalledMemoryKeys instanceof Set ? this.recalledMemoryKeys : (this.recalledMemoryKeys = new Set())
+      for (const hit of Array.isArray(hits) ? hits : []) {
+        if (hit === null || typeof hit !== 'object') continue
+        set.add(recallChunkKey(hit))
+      }
+    } catch { /* bookkeeping must never break recall */ }
+  }
+
+  /** Keys of memory chunks already injected in this turn; empty Set on failure. */
+  getRecalledMemoryKeys() {
+    try {
+      return this.recalledMemoryKeys instanceof Set ? this.recalledMemoryKeys : new Set()
+    } catch {
+      return new Set()
+    }
+  }
+
+  /** Forget which memory chunks were injected; called at every wake and on stop/reset. */
+  clearRecalledMemoryKeys() {
+    try {
+      if (this.recalledMemoryKeys instanceof Set) this.recalledMemoryKeys.clear()
+      else this.recalledMemoryKeys = new Set()
+    } catch { /* ignore */ }
+  }
 
   /**
    * Manual, current-chat-only image search over the independently stored QQ

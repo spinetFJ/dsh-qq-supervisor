@@ -170,6 +170,29 @@ export function autoRecallQueriesForItem(item, options = {}) {
 }
 
 /**
+ * Cross-mechanism identity key for one recalled chunk.
+ *
+ * The same chunk is injected twice in one turn by two independent mechanisms:
+ * the automatic wake recall (full chunk text) and the pre-send thought recall
+ * (snippet clipped with clipUtf8). Hashing the text would not match across
+ * them, so the key is built only from fields that are identical for the same
+ * chunk of the same index: the positional chunk id (`memory-N`/`slang-M`) when
+ * present, otherwise the heading/term plus the line range. Memory and slang
+ * keys never collide. Pure function, no host dependencies.
+ *
+ * @param {any} hit
+ * @returns {string}
+ */
+export function recallChunkKey(hit) {
+  const source = hit?.source === 'slang' ? 'slang' : 'memory'
+  const id = hit?.id
+  const hasId = id !== undefined && id !== null && String(id) !== ''
+  if (hasId) return `${source}:${String(id)}`
+  const anchor = hit?.headingPath || hit?.title || hit?.term || ''
+  return `${source}|${anchor}|${hit?.lineStart ?? ''}|${hit?.lineEnd ?? ''}`
+}
+
+/**
  * Merge hits from several current-turn queries (a digest can try a few
  * messages). A chunk is included at most once, keeping its best score, and
  * automatic recall takes at most one chunk per heading so one long section
@@ -287,7 +310,7 @@ function renderHit(hit, rank, memoryFile) {
  *
  * @param {any[]} hits
  * @param {{ maxChars?: number, memoryFile?: string }} [options]
- * @returns {{ text: string, includedCount: number, chars: number } | undefined}
+ * @returns {{ text: string, includedCount: number, chars: number, includedHits: any[] } | undefined}
  */
 export function formatAutoMemoryRecallBlock(hits, options = {}) {
   if (!Array.isArray(hits) || hits.length === 0) return undefined
@@ -309,12 +332,17 @@ export function formatAutoMemoryRecallBlock(hits, options = {}) {
   const compose = parts => `${header}\n\n${parts.join('\n\n')}\n${footer}`
   if (charsOf(compose([])) > maxChars) return undefined
   const blocks = []
+  const includedHits = []
   for (const hit of hits) {
     const block = renderHit(hit, blocks.length + 1, memoryFile)
     blocks.push(block)
-    if (charsOf(compose(blocks)) > maxChars) blocks.pop()
+    includedHits.push(hit)
+    if (charsOf(compose(blocks)) > maxChars) {
+      blocks.pop()
+      includedHits.pop()
+    }
   }
   if (blocks.length === 0) return undefined
   const text = compose(blocks)
-  return { text, includedCount: blocks.length, chars: charsOf(text) }
+  return { text, includedCount: blocks.length, chars: charsOf(text), includedHits }
 }

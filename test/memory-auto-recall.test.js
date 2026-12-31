@@ -8,6 +8,7 @@ import {
   formatAutoMemoryRecallBlock,
   isSubstantiveAutoRecallQuery,
   parseAutoRecallMessages,
+  recallChunkKey,
   selectAutoRecallHits,
 } from '../src/memory-auto-recall.js'
 
@@ -141,4 +142,57 @@ test('auto memory block has stable markers, old-memory warning, metadata and an 
   const tight = formatAutoMemoryRecallBlock([{ ...hit, text: '短片段' }], { maxChars: 400 })
   assert.ok(tight === undefined || tight.includedCount === 1)
   assert.equal(formatAutoMemoryRecallBlock([hit], { maxChars: 300 }), undefined)
+})
+
+test('recallChunkKey identifies one chunk across mechanisms without hashing text', () => {
+  // With an id the key is source:id only.
+  assert.equal(recallChunkKey({ source: 'memory', id: 'memory-7', text: '甲' }), 'memory:memory-7')
+  assert.equal(recallChunkKey({ source: 'slang', id: 'slang-3', text: '乙' }), 'slang:slang-3')
+  // The same chunk seen by the auto recall (full text) and the send recall
+  // (clipped snippet) yields the same key, even when the text differs.
+  const autoHit = {
+    source: 'memory',
+    id: 'memory-7',
+    headingPath: 'QQ 总控长期记忆 › 主人偏好',
+    title: '主人偏好',
+    lineStart: 10,
+    lineEnd: 12,
+    text: '完整的原始记忆片段。'.repeat(200),
+  }
+  const sendHit = { ...autoHit, text: '完整', snippet: '完整' }
+  assert.equal(recallChunkKey(autoHit), recallChunkKey(sendHit))
+  assert.equal(recallChunkKey({ ...autoHit, id: undefined }), recallChunkKey({ ...sendHit, id: undefined, text: 'x' }))
+
+  // Without an id the composite heading/term + line range key is used.
+  assert.equal(
+    recallChunkKey({ source: 'memory', headingPath: '总 › 节', lineStart: 4, lineEnd: 9 }),
+    'memory|总 › 节|4|9',
+  )
+  assert.equal(recallChunkKey({ source: 'slang', term: '车', lineStart: 90, lineEnd: 90 }), 'slang|车|90|90')
+  assert.equal(recallChunkKey({ source: 'slang', title: '车', lineStart: 90, lineEnd: 90 }), 'slang|车|90|90')
+  assert.equal(recallChunkKey({ source: 'memory', title: '标题', lineStart: 1, lineEnd: 2 }), 'memory|标题|1|2')
+  assert.equal(recallChunkKey({ source: 'memory', id: '' }), 'memory|||')
+  // A different line range is a different chunk.
+  assert.notEqual(
+    recallChunkKey({ source: 'memory', headingPath: '总 › 节', lineStart: 4, lineEnd: 9 }),
+    recallChunkKey({ source: 'memory', headingPath: '总 › 节', lineStart: 4, lineEnd: 10 }),
+  )
+  // Memory and slang never collide, with or without an id.
+  assert.notEqual(recallChunkKey({ source: 'memory', id: 'memory-1' }), recallChunkKey({ source: 'slang', id: 'memory-1' }))
+  assert.notEqual(
+    recallChunkKey({ source: 'memory', headingPath: '同名', lineStart: 1, lineEnd: 1 }),
+    recallChunkKey({ source: 'slang', headingPath: '同名', lineStart: 1, lineEnd: 1 }),
+  )
+  // Missing source defaults to memory; malformed input degrades without throwing.
+  assert.equal(recallChunkKey({ id: 'memory-2' }), 'memory:memory-2')
+  assert.equal(recallChunkKey(undefined), 'memory|||')
+
+  // The formatted block exposes the hits that actually fit the budget.
+  const blocks = formatAutoMemoryRecallBlock(
+    [{ id: 'memory-1', title: '甲', headingPath: '甲', lineStart: 1, lineEnd: 1, text: '短' },
+      { id: 'memory-2', title: '乙', headingPath: '乙', lineStart: 2, lineEnd: 2, text: '乙'.repeat(2_000) }],
+    { maxChars: 1600 },
+  )
+  assert.equal(blocks.includedCount, 1)
+  assert.deepEqual(blocks.includedHits.map(recallChunkKey), ['memory:memory-1'])
 })

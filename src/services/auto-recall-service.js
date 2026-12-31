@@ -150,6 +150,11 @@ export class AutoRecallService {
    * blocks on this optional enhancement. The underlying search may finish after
    * a timeout and keep the local model/index warm for the next wake.
    *
+   * Hits that the injected block actually included are registered on the
+   * runtime (`markRecalledMemoryHits`) so the pre-send thought recall can
+   * avoid re-injecting the same chunk later in this turn. Registration is
+   * best-effort and never blocks or fails the prompt.
+   *
    * @param {{ id?: string, kind?: string, interrupt?: boolean, text?: string }} item
    * @returns {Promise<string | undefined>}
    */
@@ -260,6 +265,12 @@ export class AutoRecallService {
         ...(result.chunks === undefined ? {} : { chunks: result.chunks }),
         ...extra,
         top: topForStatus,
+      }
+      try {
+        const includedHits = Array.isArray(block.includedHits) ? block.includedHits : result.hits.slice(0, block.includedCount)
+        this.rt.markRecalledMemoryHits?.(includedHits)
+      } catch (error) {
+        this.rt.log('warn', `auto memory recall key registration skipped: ${String(error?.message ?? error)}`)
       }
       this.rt.log('info', `auto memory recall injected: trigger=${item.kind} queries=${queries.length} hits=${block.includedCount}/${result.hits.length} chars=${block.chars} durationMs=${Date.now() - startedAt}`)
       return block.text

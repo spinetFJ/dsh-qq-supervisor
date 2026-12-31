@@ -7,11 +7,16 @@
  * a long step does not get truncated by the embedding model's token limit.
  */
 
+import { createHash } from 'node:crypto'
+
+import { clipUtf8 } from './lib/text.js'
+
 export const SEND_REASONING_CHUNK_MIN_CHARS = 350
 export const SEND_REASONING_CHUNK_MAX_CHARS = 450
 export const SEND_REASONING_CHUNK_OVERLAP_CHARS = 50
 export const SEND_REASONING_MAX_CHUNKS = 10
 export const SEND_REASONING_LEADING_CHUNKS = 2
+export const DEFAULT_COLLAPSE_MAX_SNIPPET_CHARS = 800
 
 const SENTENCE_BREAKS = new Set(Array.from('。！？!?；;…\n'))
 const CLOSING_PUNCTUATION = new Set(Array.from('”’」』）)】》"\'）'))
@@ -99,7 +104,13 @@ export function chunkReasoningQuery(text, options = {}) {
 }
 
 function hitKey(hit) {
-  return `${String(hit?.source ?? '')}:${String(hit?.id ?? '')}`
+  const source = String(hit?.source ?? '')
+  if (hit?.id !== undefined && hit?.id !== null && String(hit.id) !== '') {
+    return `${source}:${String(hit.id)}`
+  }
+  const normalized = String(hit?.text ?? '').trim().replace(/\s+/g, ' ')
+  const digest = createHash('sha1').update(normalized).digest('hex').slice(0, 16)
+  return `${source}|${String(hit?.headingPath ?? hit?.title ?? '')}|${hit?.lineStart ?? ''}|${hit?.lineEnd ?? ''}|${digest}`
 }
 
 function compareHits(left, right) {
@@ -108,6 +119,62 @@ function compareHits(left, right) {
     || Number(right.similarity ?? 0) - Number(left.similarity ?? 0)
     || String(left.source ?? '').localeCompare(String(right.source ?? ''))
     || String(left.id ?? '').localeCompare(String(right.id ?? ''), 'en', { numeric: true })
+}
+
+function sectionKey(hit) {
+  return `${String(hit?.source ?? '')}|${String(hit?.headingPath || hit?.title || hit?.term || '')}`
+}
+
+function hitBody(hit) {
+  const value = hit?.text ?? hit?.snippet
+  return typeof value === 'string' ? value : ''
+}
+
+/**
+ * Collapse multiple chunks from the same memory section into one hit while
+ * preserving every chunk's text. Different sources never merge.
+ *
+ * @param {any[]} hits
+ * @param {{ maxSnippetChars?: number }} [options]
+ * @returns {any[]}
+ */
+export function collapseSameSectionRecallHits(hits, options = {}) {
+  const list = Array.isArray(hits) ? hits : []
+  if (list.length === 0) return []
+  const maxSnippetChars = integerOption(
+    options?.maxSnippetChars,
+    DEFAULT_COLLAPSE_MAX_SNIPPET_CHARS,
+    0,
+    1_000_000,
+  )
+  const ordered = list
+    .filter(hit => hit !== null && typeof hit === 'object')
+    .sort(compareHits)
+  const grouped = new Map()
+  for (const hit of ordered) {
+    const key = sectionKey(hit)
+    const existing = grouped.get(key)
+    if (existing) existing.push(hit)
+    else grouped.set(key, [hit])
+  }
+  const collapsed = []
+  for (const group of grouped.values()) {
+    const primary = group[0]
+    if (group.length === 1) {
+      collapsed.push({ ...primary })
+      continue
+    }
+    const texts = group.map(hitBody).filter(text => text.length > 0)
+    if (texts.length > 0) {
+      const mergedText = clipUtf8(texts.join('\n'), maxSnippetChars)
+      const next = { ...primary, text: mergedText }
+      if (Object.hasOwn(primary, 'snippet')) next.snippet = mergedText
+      collapsed.push(next)
+    } else {
+      collapsed.push({ ...primary })
+    }
+  }
+  return collapsed.sort(compareHits)
 }
 
 /**

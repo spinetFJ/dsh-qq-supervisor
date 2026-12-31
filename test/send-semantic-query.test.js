@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 
 import {
   chunkReasoningQuery,
+  collapseSameSectionRecallHits,
   reasoningTextFromMessage,
   selectReasoningSemanticHits,
 } from '../src/send-semantic-query.js'
@@ -103,4 +104,102 @@ test('reasoning hit merge filters by threshold, dedupes source+id and keeps memo
     slangLimit: 1,
   })
   assert.equal(separate[0].id, 'slang-pass')
+})
+
+const recallHit = (source, id, score, extra = {}) => ({
+  source,
+  id,
+  title: '同一章节',
+  term: '',
+  headingPath: source === 'memory' ? '# MEMORY > ## 同一章节' : '',
+  lineStart: 1,
+  lineEnd: 2,
+  similarity: score,
+  score,
+  exactTermMatch: false,
+  text: `${id} body`,
+  snippet: `${id} body snippet`,
+  ...extra,
+})
+
+test('collapseSameSectionRecallHits merges memory chunks in one heading and keeps the best metadata', () => {
+  const low = recallHit('memory', 'm1', 0.70, { text: '第一段正文', lineStart: 10, lineEnd: 12 })
+  const high = recallHit('memory', 'm0', 0.95, { text: '第二段正文', lineStart: 3, lineEnd: 5 })
+  const hits = [low, high]
+  const before = JSON.parse(JSON.stringify(hits))
+  const collapsed = collapseSameSectionRecallHits(hits)
+
+  assert.equal(collapsed.length, 1)
+  assert.equal(collapsed[0].id, 'm0')
+  assert.equal(collapsed[0].title, '同一章节')
+  assert.equal(collapsed[0].lineStart, 3)
+  assert.equal(collapsed[0].lineEnd, 5)
+  assert.equal(collapsed[0].similarity, 0.95)
+  assert.equal(collapsed[0].score, 0.95)
+  assert.equal(collapsed[0].text, '第二段正文\n第一段正文')
+  assert.equal(collapsed[0].snippet, '第二段正文\n第一段正文')
+  assert.notEqual(collapsed, hits)
+  assert.deepEqual(hits, before, 'input hits are not mutated')
+
+  const twoHeadings = collapseSameSectionRecallHits([
+    recallHit('memory', 'a', 0.90, { headingPath: '# A' }),
+    recallHit('memory', 'b', 0.85, { headingPath: '# B' }),
+  ])
+  assert.equal(twoHeadings.length, 2)
+  assert.deepEqual(twoHeadings.map(hit => hit.id), ['a', 'b'])
+
+  const slangOnly = collapseSameSectionRecallHits([
+    recallHit('slang', 's1', 0.80, { title: '梗一', headingPath: '' }),
+    recallHit('slang', 's2', 0.70, { title: '梗二', headingPath: '' }),
+  ])
+  assert.equal(slangOnly.length, 2, 'slang entries are left as-is')
+
+  const crossSource = collapseSameSectionRecallHits([
+    recallHit('memory', 'm1', 0.90, { headingPath: '同名' }),
+    recallHit('slang', 's1', 0.80, { headingPath: '同名' }),
+  ])
+  assert.equal(crossSource.length, 2, 'memory and slang never merge')
+  assert.equal(crossSource[0].source, 'memory')
+  assert.equal(crossSource[1].source, 'slang')
+})
+
+test('collapseSameSectionRecallHits keeps id-less hits distinct, clips merged text and handles empty input', () => {
+  const noIdA = recallHit('memory', undefined, 0.90, { headingPath: '# 无 id 甲', text: '甲', id: undefined })
+  const noIdB = recallHit('memory', undefined, 0.80, { headingPath: '# 无 id 乙', text: '乙', id: undefined })
+  const noId = collapseSameSectionRecallHits([noIdA, noIdB])
+  assert.equal(noId.length, 2, 'id-less chunks in different sections are not collapsed')
+  const noIdSameSection = collapseSameSectionRecallHits([
+    recallHit('memory', undefined, 0.90, { headingPath: '# 同节', text: '甲', id: undefined }),
+    recallHit('memory', undefined, 0.80, { headingPath: '# 同节', text: '乙', id: undefined }),
+  ])
+  assert.equal(noIdSameSection.length, 1, 'id-less chunks in the same section still merge')
+  assert.deepEqual(noId.map(hit => hit.text).sort(), ['乙', '甲'].sort())
+
+  const clipped = collapseSameSectionRecallHits([
+    recallHit('memory', 't1', 0.9, { text: 'abcd', headingPath: '# cap' }),
+    recallHit('memory', 't2', 0.8, { text: 'efgh', headingPath: '# cap' }),
+  ], { maxSnippetChars: 5 })
+  assert.equal(clipped.length, 1)
+  assert.ok(Buffer.byteLength(clipped[0].text, 'utf8') <= 5)
+  assert.ok(clipped[0].text.startsWith('abcd'), 'clipUtf8 keeps the highest-ranked chunk first')
+  assert.equal(clipped[0].snippet, clipped[0].text)
+
+  assert.deepEqual(collapseSameSectionRecallHits([]), [])
+})
+
+test('selectReasoningSemanticHits keeps id-less memory hits distinct by composite identity', () => {
+  const idless = [
+    recallHit('memory', undefined, 0.91, { id: undefined, headingPath: '# A', text: 'alpha', lineStart: 1, lineEnd: 2 }),
+    recallHit('memory', undefined, 0.90, { id: undefined, headingPath: '# B', text: 'beta', lineStart: 3, lineEnd: 4 }),
+    recallHit('memory', undefined, 0.89, { id: undefined, headingPath: '# C', text: 'gamma', lineStart: 5, lineEnd: 6 }),
+  ]
+  const selected = selectReasoningSemanticHits(idless, { minSimilarity: 0.5, memoryLimit: 3, slangLimit: 1 })
+  assert.equal(selected.length, 3)
+  assert.deepEqual(selected.map(hit => hit.headingPath), ['# A', '# B', '# C'])
+
+  const duplicate = selectReasoningSemanticHits([
+    ...idless,
+    recallHit('memory', undefined, 0.88, { id: undefined, headingPath: '# A', text: 'alpha', lineStart: 1, lineEnd: 2 }),
+  ], { minSimilarity: 0.5, memoryLimit: 4, slangLimit: 1 })
+  assert.equal(duplicate.length, 3, 'the identical id-less hit is still deduped')
 })

@@ -1,13 +1,18 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
 
 import { OWNER_QQ } from '../src/owner.js'
+import { chunkMemory, MultiSourceMemorySearch } from '../src/memory-search.js'
 import {
   SEND_RECALL_SOURCE_KIND,
   SEND_RECALL_TIMEOUT_MS,
   SendRecallService,
   formatSendRecallMessage,
 } from '../src/send-recall.js'
+import { recallChunkKey } from '../src/memory-auto-recall.js'
 
 function searchReply({ memory = [], slang = [], warnings = [] } = {}) {
   return {
@@ -320,4 +325,267 @@ test('timeout, source warning and embedding errors fail open as no recall and on
     assert.equal(result.kind, 'none')
     assert.ok(logs.some(entry => entry.level === 'warn' && /partially failed/.test(entry.message)))
   }
+})
+
+// ---------------------------------------------------------------------------
+// Cross-mechanism dedupe with the real MEMORY.md chunker and multi-source index.
+// ---------------------------------------------------------------------------
+
+async function withTempDir(run) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'qq-send-recall-'))
+  try {
+    return await run(dir)
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+}
+
+/** Deterministic 4-dimension "embedding": one axis per keyword family. */
+function makeEmbedder() {
+  const dimensions = [['表情包', 0], ['车', 1], ['邮', 2], ['夜', 3]]
+  return {
+    meta: { id: 'send-recall-test-embedder', dir: 'test-model', dtype: 'test', device: 'test', cacheDir: 'test-cache' },
+    async embed(texts) {
+      return texts.map(text => {
+        const vector = [0, 0, 0, 0, 0.01]
+        for (const [word, index] of dimensions) if (text.includes(word)) vector[index] = 1
+        const norm = Math.hypot(...vector)
+        return vector.map(value => value / norm)
+      })
+    },
+  }
+}
+
+async function makeRealStore(dir, memoryText) {
+  const memoryPath = path.join(dir, 'MEMORY.md')
+  await fs.writeFile(memoryPath, memoryText, 'utf8')
+  const indexDir = path.join(dir, 'state')
+  const store = new MultiSourceMemorySearch({
+    memoryPath,
+    memoryIndexFile: path.join(indexDir, 'send-recall-memory-vl-index.json'),
+    slangIndexFile: path.join(indexDir, 'send-recall-slang-vl-index.json'),
+    embedder: makeEmbedder(),
+  })
+  const searchSources = store.searchSources.bind(store)
+  const searchCalls = []
+  store.searchSources = async input => {
+    searchCalls.push(input)
+    return await searchSources(input)
+  }
+  return { store, searchCalls }
+}
+
+test('a chunk already injected by the automatic wake recall is not injected again by the pre-send recall', async () => {
+  await withTempDir(async dir => {
+    const memoryText = [
+      '# 测试记忆',
+      '',
+      '## 表情包发送习惯',
+      '- 表情包单独发，不要和文字混在一起。',
+      '',
+      '## 车万相关',
+      '- 车万是东方Project的旧称，群友聊天时会用。',
+      '',
+    ].join('\n')
+    const { store, searchCalls } = await makeRealStore(dir, memoryText)
+    const firstChunk = chunkMemory(memoryText).find(chunk => chunk.heading === '表情包发送习惯')
+    assert.ok(firstChunk, 'the fixture must chunk into the expected section')
+    assert.equal(firstChunk.id, 'memory-1')
+
+    // The automatic wake recall injected this exact chunk earlier in the turn;
+    // the runtime shares its keys through getRecalledKeys.
+    const recalledKeys = new Set([recallChunkKey({ source: 'memory', ...firstChunk })])
+    const registered = []
+    const logs = []
+    const service = new SendRecallService({
+      getMemorySearchStore: () => store,
+      timeoutMs: 5_000,
+      log: (level, message) => logs.push({ level, message }),
+      getRecalledKeys: () => recalledKeys,
+      onRecalledKeys: hits => registered.push(...hits),
+    })
+
+    const reasoning = '主人在说表情包，我记得发送习惯是单独发，也顺带想到车万这个词。'
+    const result = await service.check({ chat: `private:${OWNER_QQ}`, text: '表情包', reasoning, turn: 1 })
+    assert.equal(searchCalls.length, 1, 'one search per source per query chunk')
+    assert.deepEqual(searchCalls[0].minSimilarities, { memory: 0.67, slang: 0 })
+    assert.equal(result.kind, 'hit')
+    const text = result.message.content[0].text
+    assert.doesNotMatch(text, /\[长期记忆\] 表情包发送习惯/, 'the already-injected chunk must be filtered out')
+    assert.doesNotMatch(text, /表情包单独发/)
+    assert.match(text, /\[长期记忆\] 车万相关/, 'other qualifying memory chunks still recall')
+    assert.equal(registered.length, 1)
+    assert.equal(registered[0].id, 'memory-2')
+
+    // A new wake clears the runtime's shared key set; the next turn then
+    // recalls both chunks again (the per-turn budget also resets).
+    recalledKeys.clear()
+    const nextTurn = await service.check({ chat: `private:${OWNER_QQ}`, text: '表情包', reasoning, turn: 2 })
+    assert.equal(nextTurn.kind, 'hit')
+    assert.match(nextTurn.message.content[0].text, /\[长期记忆\] 表情包发送习惯/)
+    assert.match(nextTurn.message.content[0].text, /\[长期记忆\] 车万相关/)
+    assert.equal(searchCalls.length, 2)
+  })
+})
+
+test('when every qualifying chunk was already auto-recalled the send recall is none and keeps its budget', async () => {
+  await withTempDir(async dir => {
+    const memoryText = [
+      '# 测试记忆',
+      '',
+      '## 车万相关',
+      '- 车万是东方Project的旧称，群友聊天时会用。',
+      '',
+    ].join('\n')
+    const { store } = await makeRealStore(dir, memoryText)
+    const onlyChunk = chunkMemory(memoryText)[0]
+    const recalledKeys = new Set([recallChunkKey({ source: 'memory', ...onlyChunk })])
+    let registered = 0
+    const service = new SendRecallService({
+      getMemorySearchStore: () => store,
+      timeoutMs: 5_000,
+      getRecalledKeys: () => recalledKeys,
+      onRecalledKeys: () => { registered += 1 },
+    })
+    const chat = `private:${OWNER_QQ}`
+    const reasoning = '主人在问车万是什么，我准备回答。'
+    const none = await service.check({ chat, text: '车万', reasoning, turn: 1 })
+    assert.equal(none.kind, 'none', 'nothing new to inject means no recall')
+    assert.equal(registered, 0, 'a filtered-out recall never registers keys')
+    assert.equal(service.recalledChats.has(chat), false, 'a none result does not spend the one-recall budget')
+
+    // Releasing isn't needed: the same chat can try again in the same turn.
+    recalledKeys.clear()
+    const hit = await service.check({ chat, text: '车万', reasoning, turn: 1 })
+    assert.equal(hit.kind, 'hit')
+    assert.match(hit.message.content[0].text, /\[长期记忆\] 车万相关/)
+    assert.equal(registered, 1)
+    assert.equal(service.recalledChats.has(chat), true)
+  })
+})
+
+test('text-fallback recall also filters auto-recalled keys and still returns undefined when nothing remains', async () => {
+  await withTempDir(async dir => {
+    const memoryText = [
+      '# 测试记忆',
+      '',
+      '## 车万相关',
+      '- 车万是东方Project的旧称，群友聊天时会用。',
+      '',
+    ].join('\n')
+    const { store } = await makeRealStore(dir, memoryText)
+    const onlyChunk = chunkMemory(memoryText)[0]
+    const recalledKeys = new Set([recallChunkKey({ source: 'memory', ...onlyChunk })])
+    const service = new SendRecallService({
+      getMemorySearchStore: () => store,
+      timeoutMs: 5_000,
+      getRecalledKeys: () => recalledKeys,
+    })
+    assert.equal(await service.search('车万是什么', ''), undefined)
+    recalledKeys.clear()
+    const hit = await service.search('车万是什么', '')
+    assert.ok(hit !== undefined)
+    assert.equal(hit.querySource, 'text')
+    assert.equal(hit.hits.length, 1)
+    assert.equal(hit.hits[0].title, '车万相关')
+  })
+})
+
+test('recalled-key and registration failures fail open: the original recall is kept and nothing throws', async () => {
+  const { service } = setup({
+    searchSources: async () => searchReply({ memory: [memoryHit()] }),
+    getRecalledKeys: () => { throw new Error('shared key set unavailable') },
+    onRecalledKeys: () => { throw new Error('registration failed') },
+  })
+  const result = await service.check({
+    chat: `private:${OWNER_QQ}`,
+    text: '一条记忆',
+    reasoning: '想想这条记忆怎么样。',
+    turn: 1,
+  })
+  assert.equal(result.kind, 'hit')
+  assert.match(result.message.content[0].text, /\[长期记忆\] 一条记忆/)
+
+  // An iterable (not just a Set) is accepted; a non-iterable means no filtering.
+  const iterable = new SendRecallService({
+    getMemorySearchStore: () => ({ async searchSources() { return searchReply({ memory: [memoryHit()] }) } }),
+    getRecalledKeys: () => [recallChunkKey(memoryHit())],
+  })
+  assert.equal(await iterable.search('一条记忆', '想想这条记忆怎么样。'), undefined)
+  const nonIterable = new SendRecallService({
+    getMemorySearchStore: () => ({ async searchSources() { return searchReply({ memory: [memoryHit()] }) } }),
+    getRecalledKeys: () => 42,
+  })
+  const kept = await nonIterable.search('一条记忆', '想想这条记忆怎么样。')
+  assert.equal(kept.hits.length, 1)
+})
+
+test('multiple chunks of one memory section collapse into one merged recall hit within the memory<=3 budget', async () => {
+  await withTempDir(async dir => {
+    // A long list section: chunkMemory packs list items up to ~360 chars, so
+    // 20 long items become several chunks that all share one headingPath.
+    const items = Array.from({ length: 20 }, (_, index) => `- 车万群聊记忆条目${String(index + 1).padStart(2, '0')}：${'车万'.repeat(30)}`)
+    const memoryText = [
+      '# 测试记忆',
+      '',
+      '## 车万长列表',
+      ...items,
+      '',
+      '## 别的章节',
+      '- 邮筒相关的另一条记忆。',
+      '',
+      '## 再一个章节',
+      '- 夜景相关的又一条记忆。',
+      '',
+      '## 第四个章节',
+      '- 第四条记忆。',
+      '',
+    ].join('\n')
+    const chunks = chunkMemory(memoryText)
+    const sectionChunks = chunks.filter(chunk => chunk.headingPath === '测试记忆 › 车万长列表')
+    assert.ok(sectionChunks.length >= 2, `expected a long section split into several chunks, got ${sectionChunks.length}`)
+    assert.equal(new Set(sectionChunks.map(chunk => chunk.headingPath)).size, 1)
+    const { store } = await makeRealStore(dir, memoryText)
+
+    const service = new SendRecallService({
+      getMemorySearchStore: () => store,
+      timeoutMs: 5_000,
+    })
+    const result = await service.search('车万', '主人在聊车万，我在想车万长列表里的记录。')
+    assert.ok(result !== undefined)
+    const memoryHits = result.hits.filter(hit => hit.source === 'memory')
+    assert.equal(memoryHits.length, 1, 'one section yields exactly one memory hit')
+    assert.equal(memoryHits[0].title, '车万长列表')
+    assert.equal(memoryHits[0].headingPath, '测试记忆 › 车万长列表')
+    assert.ok(Array.from(memoryHits[0].snippet).length <= 800, 'merged snippet stays within the 800-char cap')
+    // The highest-score chunk's text leads the merged snippet; later chunks
+    // are folded in after it (truncated by the 800-char cap).
+    const snippet = memoryHits[0].snippet
+    const firstEntry = /车万群聊记忆条目(\d{2})/.exec(snippet)
+    assert.ok(firstEntry !== null, 'the merged snippet starts with the best chunk list entry')
+    assert.ok(snippet.includes(`车万群聊记忆条目${firstEntry[1]}`))
+    assert.ok(result.hits.length <= 4, 'memory<=3 slang<=1 total<=4 still holds')
+    assert.ok(memoryHits.length <= 3 && result.hits.length - memoryHits.length <= 1)
+    const registered = []
+    const registering = new SendRecallService({
+      getMemorySearchStore: () => store,
+      timeoutMs: 5_000,
+      onRecalledKeys: hits => registered.push(...hits),
+    })
+    const before = await registering.search('车万', '主人在聊车万，我在想车万长列表里的记录。')
+    assert.ok(before !== undefined)
+    // One collapsed section hit registers exactly one key: the primary chunk.
+    // onRecalledKeys receives the internal hit (keeps id); the displayed
+    // result.hits shape strips id, so compare against the registered internal
+    // hit, not the sanitized memoryHits[0].
+    assert.equal(registered.length, 1, 'one collapsed section registers exactly one hit')
+    assert.equal(registered[0].headingPath, memoryHits[0].headingPath)
+    assert.equal(registered[0].lineStart, memoryHits[0].lineStart)
+    assert.equal(recallChunkKey(registered[0]), `memory:${registered[0].id}`)
+    // Proving the 800-char cap dropped text: the single section start is the
+    // best chunk, and is shorter than 800 chars on its own.
+    const best = sectionChunks.find(chunk => chunk.text.startsWith(snippet.split('\n')[0]))
+    assert.ok(best instanceof Object)
+    assert.ok(Array.from(best.text).length <= 360)
+  })
 })

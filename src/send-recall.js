@@ -10,7 +10,8 @@
 import { randomUUID } from 'node:crypto'
 import { parseChatKey } from './lib/keys.js'
 import { clipUtf8 } from './lib/text.js'
-import { chunkReasoningQuery, selectReasoningSemanticHits } from './send-semantic-query.js'
+import { chunkReasoningQuery, collapseSameSectionRecallHits, selectReasoningSemanticHits } from './send-semantic-query.js'
+import { recallChunkKey } from './memory-auto-recall.js'
 
 // Calibrated on the Qwen3-VL-Embedding-2B text side (2048 dimensions).
 // The old BGE values (0.55/0.72) are no longer used by the send-recall path.
@@ -98,6 +99,8 @@ export class SendRecallService {
    *   memoryTextMinSimilarity?: number,
    *   slangReasoningMinSimilarity?: number,
    *   slangTextMinSimilarity?: number,
+   *   getRecalledKeys?: () => Iterable<string>,
+   *   onRecalledKeys?: (hits: any[]) => void,
    * }} options
    */
   constructor(options) {
@@ -130,6 +133,15 @@ export class SendRecallService {
     this.timeoutMs = Number.isFinite(Number(options.timeoutMs))
       ? Math.min(120_000, Math.max(200, Math.trunc(Number(options.timeoutMs))))
       : SEND_RECALL_TIMEOUT_MS
+    // Cross-mechanism dedupe: the runtime shares the keys of memory chunks
+    // already injected into this turn's context by the automatic wake recall.
+    // The service never imports the runtime; both sides are best-effort.
+    this.getRecalledKeys = typeof options.getRecalledKeys === 'function'
+      ? options.getRecalledKeys
+      : () => new Set()
+    this.onRecalledKeys = typeof options.onRecalledKeys === 'function'
+      ? options.onRecalledKeys
+      : () => {}
     this.turn = undefined
     this.recalledChats = new Set()
   }
@@ -313,6 +325,37 @@ export class SendRecallService {
           || String(left.id ?? '').localeCompare(String(right.id ?? ''), 'en', { numeric: true }))
         matched = matched.slice(0, 3)
       }
+      // A long memory section becomes several chunks; reasoning can match
+      // more than one of them. Fold same-section chunks into one merged
+      // reference so a single heading cannot crowd the small send budget.
+      // Any failure falls back to the unmerged list: recall must fail open.
+      try {
+        matched = collapseSameSectionRecallHits(matched, { maxSnippetChars: 800 })
+      } catch {
+        /* keep the original matched hits */
+      }
+      // Skip chunks the automatic wake recall already injected into this
+      // turn's context. A failure to read the shared keys means "filter
+      // nothing", never a lost recall.
+      let recalledKeySet = new Set()
+      try {
+        const recalled = this.getRecalledKeys()
+        if (recalled instanceof Set) recalledKeySet = recalled
+        else if (recalled !== null && typeof recalled === 'object' && typeof recalled[Symbol.iterator] === 'function') {
+          recalledKeySet = new Set(recalled)
+        }
+      } catch {
+        recalledKeySet = new Set()
+      }
+      if (recalledKeySet.size > 0) {
+        matched = matched.filter(hit => {
+          try {
+            return !recalledKeySet.has(recallChunkKey(hit))
+          } catch {
+            return true
+          }
+        })
+      }
       const seen = new Set()
       const selected = []
       for (const hit of matched) {
@@ -322,6 +365,11 @@ export class SendRecallService {
         selected.push(hit)
       }
       if (selected.length === 0) return undefined
+      try {
+        this.onRecalledKeys(selected)
+      } catch {
+        /* key registration must never block the send */
+      }
       const querySource = result.usingReasoning === true ? 'reasoning' : 'text'
       this.log('info', `send-side memory recall hit: querySource=${querySource} threshold=${result.threshold} slangThreshold=${result.slangThreshold} hits=${selected.length} ${selected.map(hit => `${hit.source}:${hit.sourceLabel ?? hit.sourceFile ?? ''}:${hit.lineStart ?? '?'}:similarity=${hit.similarity}${hit.exactTermMatch === true ? ':exact' : ''}`).join(' | ')}`)
       return {

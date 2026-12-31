@@ -10,6 +10,8 @@ import { INBOX_KEY } from '../src/state.js'
 import { MultiSourceMemorySearch } from '../src/memory-search.js'
 import { buildMessageEnvelope } from '../src/lib/envelope.js'
 import { OWNER_QQ } from '../src/owner.js'
+import { recallChunkKey, selectAutoRecallHits } from '../src/memory-auto-recall.js'
+import { SendRecallService } from '../src/send-recall.js'
 
 const MEMORY_TEXT = [
   '# 自检记忆',
@@ -397,5 +399,94 @@ test('multi-source auto recall puts one qualified slang hit first while keeping 
     assert.equal(status.autoRecall.settings.slangTopK, 1)
     assert.equal(status.autoRecall.settings.slangMinSimilarity, 0.45)
     assert.equal(status.autoRecall.settings.slangMinScore, 0.5)
+  })
+})
+
+test('a wake registers the injected memory chunk keys for the pre-send recall and clears them on the next wake', async () => {
+  await withTempDir(async dir => {
+    const prompts = []
+    const { runtime, logs } = await makeRuntime(dir, { prompts })
+    const { store } = useStubStore(runtime, makeEmbedder())
+    const text = envelope('多发表情包呀')
+
+    // Before any wake there is nothing to share.
+    assert.equal(runtime.getRecalledMemoryKeys() instanceof Set, true)
+    assert.equal(runtime.getRecalledMemoryKeys().size, 0)
+
+    await flush(runtime, { id: 'wake-key-1', kind: 'immediate', interrupt: true, text, createdAt: Date.now() })
+    assert.equal(prompts.length, 1)
+    const block = prompts[0].content[1].text
+    assert.match(block, /标题：发送习惯/)
+
+    // The runtime registered the exact chunk that was rendered into the prompt.
+    const keys = runtime.getRecalledMemoryKeys()
+    assert.equal(keys instanceof Set, true)
+    assert.equal(keys.size, 1)
+    assert.deepEqual([...keys], ['memory:memory-1'])
+
+    // The registered key is the cross-mechanism key for that chunk: a
+    // pre-send recall sees the same id/source for the same chunk and filters it.
+    const sendHit = await store.searchSources({
+      query: '多发表情包呀',
+      topK: 20,
+      mode: 'hybrid',
+      source: 'all',
+      minSimilarities: { memory: 0.55, slang: 0.45 },
+    })
+    const sendMemoryHits = sendHit.bySource.memory.results
+    assert.ok(sendMemoryHits.length >= 1)
+    assert.equal(keys.has(recallChunkKey(sendMemoryHits[0])), true)
+    assert.equal(sendMemoryHits[0].id, 'memory-1')
+
+    // A manual clear empties the set; markRecalledMemoryHits tolerates junk.
+    runtime.clearRecalledMemoryKeys()
+    assert.equal(runtime.getRecalledMemoryKeys().size, 0)
+    runtime.markRecalledMemoryHits([null, undefined, 42, { source: 'slang', id: 'slang-9' }])
+    assert.deepEqual([...runtime.getRecalledMemoryKeys()], ['slang:slang-9'])
+    runtime.markRecalledMemoryHits('not-an-array')
+    assert.deepEqual([...runtime.getRecalledMemoryKeys()], ['slang:slang-9'])
+
+    // A new wake starts from a clean set and registers only what it injects.
+    await flush(runtime, { id: 'wake-key-2', kind: 'immediate', interrupt: true, text, createdAt: Date.now() })
+    assert.equal(prompts.length, 2)
+    assert.deepEqual([...runtime.getRecalledMemoryKeys()], ['memory:memory-1'])
+
+    // A wake that injects nothing leaves the set empty (no stale keys).
+    const plain = envelope('今天股票行情预测', { messageId: 'wake-miss', chatKey: 'group:900003', addressed: false })
+    await flush(runtime, { id: 'wake-key-3', kind: 'digest', text: `<qq-digest>${plain}</qq-digest>`, createdAt: Date.now() })
+    assert.equal(prompts.length, 3)
+    assert.equal(prompts[2].content.length, 1)
+    assert.equal(runtime.lastAutoMemoryRecall.outcome, 'no-hit')
+    assert.equal(runtime.getRecalledMemoryKeys().size, 0)
+
+    // start() wires SendRecallService to these exact runtime methods (this
+    // assembled runtime is not started). A service built from them shares the
+    // same live Set through the getter/registrar.
+    const wired = new SendRecallService({
+      getMemorySearchStore: () => store,
+      getRecalledKeys: () => runtime.getRecalledMemoryKeys(),
+      onRecalledKeys: hits => runtime.markRecalledMemoryHits(hits),
+    })
+    runtime.markRecalledMemoryHits([{ source: 'memory', id: 'memory-2' }])
+    assert.equal(wired.getRecalledKeys().has('memory:memory-2'), true)
+    wired.onRecalledKeys([{ source: 'memory', id: 'memory-3' }])
+    assert.equal(runtime.getRecalledMemoryKeys().has('memory:memory-3'), true)
+    void logs
+  })
+})
+
+test('resetQqTurnTracking and stop clear the recalled memory keys', async () => {
+  await withTempDir(async dir => {
+    const prompts = []
+    const { runtime } = await makeRuntime(dir, { prompts })
+    runtime.markRecalledMemoryHits([{ source: 'memory', id: 'memory-1' }])
+    assert.equal(runtime.getRecalledMemoryKeys().size, 1)
+    runtime.resetQqTurnTracking()
+    assert.equal(runtime.getRecalledMemoryKeys().size, 0)
+
+    runtime.markRecalledMemoryHits([{ source: 'slang', id: 'slang-1' }])
+    runtime.domain = undefined
+    await runtime.stop()
+    assert.equal(runtime.getRecalledMemoryKeys().size, 0)
   })
 })
