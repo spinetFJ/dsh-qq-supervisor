@@ -19,6 +19,7 @@ import { clipUtf8, formatLocalIso } from '../lib/text.js'
 import {
   installSupervisorToolSurfaceOverlay,
   slimSupervisorPromptAssembly,
+  slimSupervisorPreStepDecision,
 } from '../supervisor-surface.js'
 import {
   SessionCompletionNotifier,
@@ -484,6 +485,22 @@ export class SupervisorSessionService {
             return slimSupervisorPromptAssembly(assembly, context, agent, { frameworkOff: frameworkOff() })
           }, { prepend: true })
           : undefined
+        // Supervisor-only framework user-injection filter (agent/pre-step
+        // waterfall): when frameworkPromptEnabled=false, drop the skill
+        // catalog, time context and AGENTS.md messages before they are
+        // appended to the supervisor session. Tool schemas and required
+        // runtime context (working-directory) stay; other agents are never
+        // touched because the listener bails unless payload.agent === agent.
+        const offPreStep = typeof agent.ctx.on === 'function'
+          ? subscribe(agent.ctx, DSH_EVENTS.agentPreStep, async (payload, next) => {
+            const decision = await next()
+            return slimSupervisorPreStepDecision(decision, {
+              payloadAgent: payload?.agent,
+              agent,
+              frameworkOff: this.rt.config.frameworkPromptEnabled === false,
+            })
+          }, { prepend: true })
+          : undefined
         // Optional runtime contexts (cwd, time, ...) are non-required by
         // default; suppressRuntimeContext() removes them for the supervisor
         // scope only and is independent of other agents/sessions. Required
@@ -499,6 +516,7 @@ export class SupervisorSessionService {
         return () => {
           try { offRuntimeContext?.() } catch { /* ignore */ }
           try { offCuaPrompt?.() } catch { /* ignore */ }
+          try { offPreStep?.() } catch { /* ignore */ }
           try { offToolSurface?.() } catch { /* ignore */ }
           try { offPersona?.() } catch { /* ignore */ }
           try { offPrompt?.() } catch { /* ignore */ }

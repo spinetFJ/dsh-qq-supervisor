@@ -114,6 +114,51 @@ export function slimSupervisorPromptAssembly(assembly, context, agent, options =
   return assembly
 }
 
+/**
+ * DSH framework user-message injections that `frameworkPromptEnabled=false`
+ * additionally removes from the supervisor's model step (agent/pre-step
+ * waterfall payload). Exactly these three source kinds:
+ *   - 'skill-catalog'      技能目录（系统提示里工具 schema 仍保留，skill 等工具照常可调用）
+ *   - 'time-context'       时间
+ *   - 'agent-instructions' AGENTS.md
+ * Everything else survives untouched, notably 'runtime-context' (the required
+ * working-directory/cwd context) and 'skill-invocation', plus ordinary user
+ * messages. No compensating text is inserted.
+ */
+export const FRAMEWORK_INJECTION_KINDS = new Set([
+  'skill-catalog',
+  'time-context',
+  'agent-instructions',
+])
+
+/**
+ * Supervisor-only filter for DSH framework user injections in the
+ * `agent/pre-step` waterfall decision.
+ *
+ * The pre-step decision is `{ kind: 'enter', messages, startsRequestSeries? }`
+ * (or `{ kind: 'skip' }`). When `frameworkOff === true`, the payload belongs to
+ * this supervisor agent, and the decision enters, the three framework
+ * injection messages are dropped from the step input before they are appended
+ * to the session. Every other decision field (e.g. `startsRequestSeries`) and
+ * every other message (runtime-context/cwd, skill-invocation, ordinary user)
+ * are preserved. In all other cases (switch on, another agent, non-enter, or a
+ * malformed decision) the decision is returned unchanged. Tool schemas are not
+ * touched here: they live on the request, so skill tools stay callable.
+ *
+ * @param {any} decision
+ * @param {{ payloadAgent?: any, agent?: any, frameworkOff?: boolean }} [options]
+ */
+export function slimSupervisorPreStepDecision(decision, options = {}) {
+  const { payloadAgent, agent, frameworkOff } = options
+  if (frameworkOff !== true || payloadAgent !== agent || decision?.kind !== 'enter' || !Array.isArray(decision.messages)) {
+    return decision
+  }
+  return {
+    ...decision,
+    messages: decision.messages.filter(message => !FRAMEWORK_INJECTION_KINDS.has(message?.source?.kind)),
+  }
+}
+
 const TOOL_DESCRIPTION_OVERRIDES = {
   pwsh: 'Run a PowerShell command in a fresh pwsh process; supports workdir, background jobs, timeout and sandbox escalation. Details: qq_toolkit path="tools/pwsh".',
   plugin_manager: 'Manage profile plugins/bundles (list, enable/disable, install/remove, version exemptions). Requires danger-full-access; changes affect every session. Full cautions: qq_toolkit path="tools/plugin_manager".',

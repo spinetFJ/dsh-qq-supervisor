@@ -3,9 +3,12 @@ import assert from 'node:assert/strict'
 
 import { Config, resolveConfig } from '../src/config.js'
 import {
+  FRAMEWORK_INJECTION_KINDS,
   SUPERVISOR_OWN_SECTION_NAMES,
   slimSupervisorPromptAssembly,
+  slimSupervisorPreStepDecision,
 } from '../src/supervisor-surface.js'
+import { DSH_EVENTS } from '../src/dsh/events.js'
 import { makeExistingSupervisorRuntime, withTempDir } from './helpers/harness.js'
 
 /** Shape of cordis' Volatile<T> handed to apply() as a Config field. */
@@ -313,4 +316,231 @@ test('a fake host context without a ctx.on (no waterfall hook) still attaches an
   assert.equal(config.frameworkPromptEnabled, true)
   assert.equal(Config.dict.frameworkPromptEnabled.meta.default, true)
   assert.equal(Config.dict.frameworkPromptEnabled.meta.volatile, true)
+  assert.equal(DSH_EVENTS.agentPreStep, 'agent/pre-step')
+})
+
+// ---------------------------------------------------------------------------
+// frameworkPromptEnabled=false: DSH framework user injections (agent/pre-step)
+// ---------------------------------------------------------------------------
+
+function snapshotPreStepDecision() {
+  return {
+    kind: 'enter',
+    startsRequestSeries: true,
+    messages: [
+      { role: 'user', content: 'QQ 群消息：有人在吗', source: { kind: 'qq-message' } },
+      { role: 'user', content: '<available_skills>…</available_skills>', source: { kind: 'skill-catalog' } },
+      { role: 'user', content: 'Current time: 12:00', source: { kind: 'time-context' } },
+      { role: 'user', content: AGENTS_MD, source: { kind: 'agent-instructions' } },
+      { role: 'user', content: 'Current working directory: "E:/work".', source: { kind: 'runtime-context' } },
+      { role: 'user', content: '<skill_invocation name="qq_chat">…</skill_invocation>', source: { kind: 'skill-invocation' } },
+    ],
+  }
+}
+const AGENTS_MD = '# AGENTS.md\n请遵循仓库规范。'
+
+test('frameworkPromptEnabled off: only the three framework user injections are dropped from the pre-step decision', () => {
+  assert.deepEqual([...FRAMEWORK_INJECTION_KINDS], ['skill-catalog', 'time-context', 'agent-instructions'])
+  const agent = { id: 'supervisor' }
+  const decision = snapshotPreStepDecision()
+  const result = slimSupervisorPreStepDecision(decision, { payloadAgent: agent, agent, frameworkOff: true })
+  assert.notEqual(result, decision, 'a filtered decision is a new object')
+  assert.equal(result.kind, 'enter')
+  assert.equal(result.startsRequestSeries, true, 'other decision fields survive')
+  assert.deepEqual(result.messages.map(message => message.source.kind), [
+    'qq-message', 'runtime-context', 'skill-invocation',
+  ])
+  assert.equal(result.messages[1].content, 'Current working directory: "E:/work".', 'required cwd runtime context is kept')
+  assert.equal(result.messages[0].content, decision.messages[0].content, 'ordinary user message content is untouched')
+  assert.equal(decision.messages.length, 6, 'the input decision is never mutated')
+})
+
+test('frameworkPromptEnabled off: messages without a recognised source kind are preserved and the filter is idempotent', () => {
+  const agent = { id: 'supervisor' }
+  const decision = {
+    kind: 'enter',
+    messages: [
+      { role: 'user', content: 'plain user message' },
+      { role: 'user', content: 'no source', source: undefined },
+      { role: 'user', content: 'unknown', source: { kind: 'some-future-injection' } },
+      { role: 'assistant', content: 'assistant text', source: { kind: 'model' } },
+      { role: 'user', content: 'skill', source: { kind: 'skill-catalog' } },
+    ],
+  }
+  const once = slimSupervisorPreStepDecision(decision, { payloadAgent: agent, agent, frameworkOff: true })
+  assert.deepEqual(once.messages.map(message => message.role), ['user', 'user', 'user', 'assistant'])
+  assert.equal(once.messages[2].source.kind, 'some-future-injection')
+  assert.equal(once.messages[3].content, 'assistant text', 'only framework-injection kinds are matched')
+  const twice = slimSupervisorPreStepDecision(once, { payloadAgent: agent, agent, frameworkOff: true })
+  assert.deepEqual(twice.messages.map(message => message.content), once.messages.map(message => message.content))
+})
+
+test('frameworkPromptEnabled on / another agent / non-enter / malformed decision passes through unchanged', () => {
+  const agent = { id: 'supervisor' }
+  const otherAgent = { id: 'ordinary' }
+  const decision = snapshotPreStepDecision()
+
+  const on = slimSupervisorPreStepDecision(decision, { payloadAgent: agent, agent, frameworkOff: false })
+  assert.equal(on, decision, 'switch on: identity')
+  assert.equal(on.messages.length, 6)
+  const absent = slimSupervisorPreStepDecision(decision, { payloadAgent: agent, agent })
+  assert.equal(absent, decision, 'switch absent: identity')
+  const truthy = slimSupervisorPreStepDecision(decision, { payloadAgent: agent, agent, frameworkOff: 'yes' })
+  assert.equal(truthy, decision, 'only strict true filters')
+
+  const other = slimSupervisorPreStepDecision(decision, { payloadAgent: otherAgent, agent, frameworkOff: true })
+  assert.equal(other, decision, 'another agent: identity')
+  assert.equal(other.messages.length, 6)
+  const missingAgent = slimSupervisorPreStepDecision(decision, { payloadAgent: undefined, agent, frameworkOff: true })
+  assert.equal(missingAgent, decision, 'payload without the agent: identity')
+
+  const skip = { kind: 'skip' }
+  assert.equal(slimSupervisorPreStepDecision(skip, { payloadAgent: agent, agent, frameworkOff: true }), skip)
+  const otherKind = { kind: 'skip', messages: [{ source: { kind: 'time-context' } }] }
+  assert.equal(slimSupervisorPreStepDecision(otherKind, { payloadAgent: agent, agent, frameworkOff: true }), otherKind)
+  const noMessages = { kind: 'enter' }
+  assert.equal(slimSupervisorPreStepDecision(noMessages, { payloadAgent: agent, agent, frameworkOff: true }), noMessages)
+  const badMessages = { kind: 'enter', messages: null }
+  assert.equal(slimSupervisorPreStepDecision(badMessages, { payloadAgent: agent, agent, frameworkOff: true }), badMessages)
+  for (const value of [null, undefined, 0, 'enter']) {
+    assert.equal(slimSupervisorPreStepDecision(value, { payloadAgent: agent, agent, frameworkOff: true }), value)
+  }
+})
+
+test('runtime attach registers an agent-scoped agent/pre-step waterfall hook that filters only when the live switch is off', async () => {
+  await withTempDir(async dir => {
+    const agentId = 'session-framework-prestep'
+    const systemPrompt = makeFakeSystemPrompt()
+    const hooks = []
+    const frameworkPromptEnabled = volatile(true)
+    const { runtime, agent } = await makeExistingSupervisorRuntime({
+      dir,
+      agentId,
+      systemPrompt,
+      hooks,
+      config: { frameworkPromptEnabled },
+    })
+    agent.ctx.on = (event, listener, options) => { const hook = { event, listener, options, removed: false }; hooks.push(hook); return () => { hook.removed = true } }
+    const preStepHook = () => hooks.find(hook => hook.event === 'agent/pre-step')
+    let nextCalls = 0
+    const runPreStep = async (payload) => {
+      const hook = preStepHook()
+      assert.ok(hook, 'the supervisor registered an agent/pre-step waterfall listener')
+      const decision = snapshotPreStepDecision()
+      const out = await hook.listener(payload, async () => { nextCalls += 1; return decision })
+      return { out, decision, hook }
+    }
+    try {
+      await runtime.start()
+      const hook = preStepHook()
+      assert.ok(hook, 'agent/pre-step is subscribed inside the agent scope')
+      assert.equal(hook.options?.prepend, true, 'the listener is the outermost waterfall layer')
+      assert.equal(hooks.filter(candidate => candidate.event === 'agent/pre-step').length, 1)
+
+      // Default on: every message passes through untouched.
+      let run = await runPreStep({ agent })
+      assert.equal(run.out, run.decision, 'switch on: the decision object is returned unchanged')
+      assert.equal(run.out.messages.length, 6)
+      assert.equal(nextCalls, 1, 'next() is awaited exactly once per step')
+
+      // Live off: the three framework injections disappear from this step; the
+      // remaining fields and messages stay (cwd runtime context kept).
+      frameworkPromptEnabled.set(false)
+      assert.equal(runtime.config.frameworkPromptEnabled, false)
+      run = await runPreStep({ agent })
+      assert.deepEqual(run.out.messages.map(message => message.source.kind), [
+        'qq-message', 'runtime-context', 'skill-invocation',
+      ])
+      assert.equal(run.out.startsRequestSeries, true, 'startsRequestSeries is preserved')
+      assert.equal(run.out.kind, 'enter')
+      assert.equal(nextCalls, 2, 'next() is still awaited exactly once per step')
+
+      // Another agent on the same hook is never filtered while the switch is off.
+      run = await runPreStep({ agent: { id: 'ordinary' } })
+      assert.equal(run.out, run.decision, 'other agent: identity')
+      assert.equal(run.out.messages.length, 6, 'other agents keep every framework injection')
+      run = await runPreStep(undefined)
+      assert.equal(run.out.messages.length, 6, 'a payload without an agent is not filtered')
+
+      // Live back on: no re-attach, the same hook stops filtering.
+      frameworkPromptEnabled.set(true)
+      run = await runPreStep({ agent })
+      assert.equal(run.out, run.decision)
+      assert.equal(run.out.messages.length, 6)
+      assert.equal(runtime.attachments.has(agent), true, 'no re-attach happened')
+
+      // Detach releases the pre-step subscription.
+      runtime.detachAgent(agent)
+      assert.equal(hook.removed, true, 'the agent/pre-step hook is disposed with the attachment')
+    } finally {
+      await runtime.stop()
+    }
+  }, 'qq-framework-prestep-')
+})
+
+test('runtime attach off at startup: the pre-step filter is active immediately and stops once the switch turns back on', async () => {
+  await withTempDir(async dir => {
+    const agentId = 'session-framework-prestep-off'
+    const systemPrompt = makeFakeSystemPrompt()
+    const hooks = []
+    const frameworkPromptEnabled = volatile(false)
+    const { runtime, agent } = await makeExistingSupervisorRuntime({
+      dir,
+      agentId,
+      systemPrompt,
+      hooks,
+      config: { frameworkPromptEnabled },
+    })
+    agent.ctx.on = (event, listener, options) => { const hook = { event, listener, options, removed: false }; hooks.push(hook); return () => { hook.removed = true } }
+    const fireVolatile = () => { for (const hook of hooks) if (hook.event === 'loader/volatile-update' && !hook.removed) hook.listener() }
+    const runPreStep = async () => {
+      const hook = hooks.find(candidate => candidate.event === 'agent/pre-step')
+      assert.ok(hook)
+      const decision = snapshotPreStepDecision()
+      return { decision, out: await hook.listener({ agent }, async () => decision) }
+    }
+    try {
+      await runtime.start()
+      assert.equal(runtime.config.frameworkPromptEnabled, false)
+      let run = await runPreStep()
+      assert.deepEqual(run.out.messages.map(message => message.source.kind), [
+        'qq-message', 'runtime-context', 'skill-invocation',
+      ], 'off at startup filters without any volatile update')
+
+      frameworkPromptEnabled.set(true)
+      fireVolatile()
+      run = await runPreStep()
+      assert.equal(run.out, run.decision, 'turning the switch on restores the framework injections live')
+
+      frameworkPromptEnabled.set(false)
+      fireVolatile()
+      run = await runPreStep()
+      assert.equal(run.out.messages.length, 3, 'turning the switch off filters again, same hook')
+    } finally {
+      await runtime.stop()
+    }
+  }, 'qq-framework-prestep-off-')
+})
+
+test('attach stays failure-isolated when the host agent has no ctx.on for the pre-step hook', async () => {
+  await withTempDir(async dir => {
+    const agentId = 'session-framework-prestep-noing'
+    const systemPrompt = makeFakeSystemPrompt()
+    const { runtime, agent } = await makeExistingSupervisorRuntime({
+      dir,
+      agentId,
+      systemPrompt,
+      config: { frameworkPromptEnabled: false },
+    })
+    // Strip ctx.on so both waterfall hooks (system-prompt/assemble and
+    // agent/pre-step) take the `typeof agent.ctx.on === 'function'` skip branch.
+    delete agent.ctx.on
+    assert.equal(typeof agent.ctx.on, 'undefined', 'ctx.on is absent')
+    try {
+      await runtime.start()
+      assert.equal(runtime.attachments.has(agent), true, 'attach still succeeds without a ctx.on')
+    } finally {
+      await runtime.stop()
+    }
+  }, 'qq-framework-prestep-noing-')
 })

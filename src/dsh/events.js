@@ -13,6 +13,7 @@ export const DSH_EVENTS = Object.freeze({
   agentInboxClaimed: 'agent/inbox/claimed',
   agentInboxDiscarded: 'agent/inbox/discarded',
   agentTurnStopping: 'agent/turn-stopping',
+  agentPreStep: 'agent/pre-step',
   sessionEvent: 'session/event',
   loaderVolatileUpdate: 'loader/volatile-update',
   llmStream: 'llm/stream',
