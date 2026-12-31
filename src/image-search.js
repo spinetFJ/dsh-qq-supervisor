@@ -352,7 +352,7 @@ export async function fetchDeepSeekImageSearch(options = {}) {
         ...authorization.headers,
         'content-type': 'application/json',
         accept: 'application/json',
-        'user-agent': 'dsh-qq-supervisor-image-search/0.1.4',
+        'user-agent': 'dsh-qq-supervisor-image-search/0.1.5',
       },
       body: JSON.stringify(body),
       signal: requestSignal,
