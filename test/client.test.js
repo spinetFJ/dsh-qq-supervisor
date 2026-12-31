@@ -697,6 +697,57 @@ test('memoryInjectEnabled registers on the prompts tab as a default-off switch w
   ])
 })
 
+test('frameworkPromptEnabled registers on the prompts tab as a default-on switch with zh/en copy', () => {
+  const exports = loadExports()
+  let dictionary
+  const ctx = {
+    effect(run) { return run() },
+    locale: {
+      bind: () => key => key,
+      register(namespace, values) { dictionary = values; return () => {} },
+    },
+    configForms: { get() { return {} } },
+    slots: { inject(_name, register) { return register() }, register() { return () => {} } },
+  }
+  exports.apply(ctx)
+  const { FIELDS, TAB_DEFS, planTabOps } = exports.__test
+  assert.deepEqual(realm(FIELDS.frameworkPromptEnabled), { type: 'boolean', def: true })
+  // Exactly one owning tab: the prompts save group, never a second tab.
+  const owners = TAB_DEFS.filter(def => def.fields.includes('frameworkPromptEnabled'))
+  assert.equal(owners.length, 1, 'exactly one tab owns frameworkPromptEnabled')
+  assert.equal(owners[0].id, 'prompts', 'frameworkPromptEnabled belongs to the prompts tab')
+  assert.ok(owners[0].fields.includes('memoryInjectEnabled'), 'the prompts tab still owns the memory switch beside it')
+  // zh/en dictionary keys stay in lockstep and carry the documented copy.
+  for (const key of ['field_frameworkPromptEnabled', 'hint_frameworkPromptEnabled']) {
+    assert.equal(typeof dictionary.zh[key], 'string', `zh ${key}`)
+    assert.equal(typeof dictionary.en[key], 'string', `en ${key}`)
+    assert.ok(dictionary.zh[key].length > 0, `zh ${key} non-empty`)
+    assert.ok(dictionary.en[key].length > 0, `en ${key} non-empty`)
+  }
+  for (const text of [dictionary.zh.hint_frameworkPromptEnabled, dictionary.en.hint_frameworkPromptEnabled]) {
+    assert.match(text, /默认开启|On by default|Default on/i)
+    assert.match(text, /仅对总控|总控|supervisor only|for the supervisor/i)
+    assert.match(text, /不补偿|不补任何|no compensating/i)
+    assert.match(text, /其他 DSH 会话和其他 agent|其他 DSH 会话和 agent|Other DSH sessions and agents are unaffected/i)
+    assert.match(text, /重载|reload/i)
+    assert.doesNotMatch(text, /v0\.\d+\.\d+/, 'no hard-coded version number in the hint')
+  }
+  // A default-on switch writes only when the boolean actually changes.
+  const prompts = TAB_DEFS.find(def => def.id === 'prompts')
+  const all = new Set(TAB_DEFS.flatMap(def => def.fields))
+  assert.deepEqual(realm(planTabOps(prompts.fields, { frameworkPromptEnabled: false }, {}, all, true).ops), [
+    { op: 'set', path: ['frameworkPromptEnabled'], value: false },
+  ])
+  assert.deepEqual(realm(planTabOps(prompts.fields, { frameworkPromptEnabled: true }, {}, all, true).ops), [])
+  assert.deepEqual(realm(planTabOps(prompts.fields, { frameworkPromptEnabled: false }, { frameworkPromptEnabled: false }, all, true).ops), [])
+  assert.deepEqual(realm(planTabOps(prompts.fields, { frameworkPromptEnabled: true }, { frameworkPromptEnabled: false }, all, true).ops), [
+    { op: 'set', path: ['frameworkPromptEnabled'], value: true },
+  ])
+  assert.deepEqual(realm(planTabOps(prompts.fields, { frameworkPromptEnabled: 'yes' }, {}, all, true).ops), [], 'non-boolean draft is not written')
+  assert.deepEqual(realm(planTabOps(prompts.fields, { frameworkPromptEnabled: false }, {}, all, false).ops), [], 'read-only document writes nothing')
+  assert.deepEqual(realm(planTabOps(prompts.fields, { frameworkPromptEnabled: false }, {}, new Set([...all].filter(name => name !== 'frameworkPromptEnabled')), true).ops), [], 'non-live field writes nothing')
+})
+
 test('jev decision wake fields register on the behavior tab with a marked secret key', () => {
   const { FIELDS, TAB_DEFS, isSecretField, secretFieldSet, parseNumericDraft } = loadExports().__test
   const names = ['jevEnabled', 'jevBaseUrl', 'jevModel', 'jevKey', 'jevTimeoutMs', 'jevScoreThreshold']

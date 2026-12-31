@@ -45,26 +45,72 @@ export const REMOVED_SUPERVISOR_SECTIONS = new Set([
 export const WITHDRAWN_SUPERVISOR_SECTIONS = new Set([CUA_SECTION_NAME])
 
 /**
- * Supervisor-only text-section filtering. Whole unrelated sections are
- * removed; the CUA guidance/pointer section is emptied so DSH withdraws any
- * previously admitted copy. No Computer Use instruction reaches the
- * supervisor's prompt. Other agents are untouched.
+ * Sections the QQ supervisor itself owns and registers on the shared
+ * SystemPrompt service (`deployment:persona-prefix`,
+ * `qq-supervisor:operating`). They are the ONLY text allowed to survive the
+ * supervisor's `frameworkPromptEnabled=false` mode. The allowlist is
+ * name-based on purpose: every other section, including any DSH framework
+ * section added by a future DSH version, is withdrawn instead of relying on
+ * a hard-coded blocklist.
  */
-export function slimSupervisorPromptAssembly(assembly, context, agent) {
+export const SUPERVISOR_OWN_SECTION_NAMES = new Set([
+  'deployment:persona-prefix',
+  'qq-supervisor:operating',
+])
+
+/**
+ * Supervisor-only prompt presentation control.
+ *
+ * Default (`options.frameworkOff` false/absent): whole unrelated sections are
+ * removed; the CUA guidance/pointer section is emptied so DSH withdraws any
+ * previously admitted copy. This is the original behaviour.
+ *
+ * `options.frameworkOff === true`: the whole DSH framework system-prompt layer
+ * is withdrawn from the supervisor only. Sections are kept in the assembly
+ * (never omitted) and every non-supervisor section is emptied with
+ * `interpolate: false` so DSH emits its normal supersession update for
+ * already-admitted sections and never admits new ones; DSH requires empty
+ * text for withdrawal because an omitted admitted section leaves its old
+ * instructions in place. Only `SUPERVISOR_OWN_SECTION_NAMES` keep their text.
+ * Presentation contexts are cleared (`contexts = []`), which removes the cwd
+ * context (and every other registered runtime context) from the supervisor's
+ * presentation only. No compensating rule text is added anywhere.
+ *
+ * Other agents are never touched: the whole function bails out unless
+ * `context.agent === agent`.
+ *
+ * @param {any} assembly
+ * @param {any} context
+ * @param {any} agent
+ * @param {{ frameworkOff?: boolean }} [options]
+ */
+export function slimSupervisorPromptAssembly(assembly, context, agent, options = {}) {
   if (context?.agent !== agent || assembly === null || typeof assembly !== 'object') return assembly
+  const frameworkOff = options.frameworkOff === true
   if (Array.isArray(assembly.sections)) {
-    const original = assembly.sections
-    const sections = []
-    for (const section of original) {
-      if (REMOVED_SUPERVISOR_SECTIONS.has(section.name)) continue
-      if (WITHDRAWN_SUPERVISOR_SECTIONS.has(section.name) && section.retire !== true) {
+    if (frameworkOff) {
+      for (const section of assembly.sections) {
+        if (section === null || typeof section !== 'object') continue
+        if (SUPERVISOR_OWN_SECTION_NAMES.has(section.name)) continue
+        if (section.retire === true) continue
         section.text = ''
         section.interpolate = false
       }
-      sections.push(section)
+    } else {
+      const original = assembly.sections
+      const sections = []
+      for (const section of original) {
+        if (REMOVED_SUPERVISOR_SECTIONS.has(section.name)) continue
+        if (WITHDRAWN_SUPERVISOR_SECTIONS.has(section.name) && section.retire !== true) {
+          section.text = ''
+          section.interpolate = false
+        }
+        sections.push(section)
+      }
+      if (sections.length !== original.length) assembly.sections = sections
     }
-    if (sections.length !== original.length) assembly.sections = sections
   }
+  if (frameworkOff && Array.isArray(assembly.contexts)) assembly.contexts = []
   return assembly
 }
 

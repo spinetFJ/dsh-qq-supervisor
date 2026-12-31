@@ -381,6 +381,71 @@ export class SupervisorSessionService {
     }
   }
 
+  /**
+   * Reconcile the supervisor-scope runtime-context suppressor with the live
+   * frameworkPromptEnabled switch. The host returns the exact Cordis effect
+   * disposer; we hold it while the switch is off and release it as soon as the
+   * switch turns back on. A watcher runs only while attached AND off, so the
+   * already-open attachment effect stays the single owner and no work happens
+   * while the feature keeps its default (on) state.
+   *
+   * Every host touch is optional: a Host without suppressRuntimeContext()
+   * degrades to "no suppression" (the waterfall still clears contexts from the
+   * supervisor's presentation) and a throwing call is logged, never thrown.
+   *
+   * @param {any} agent
+   * @param {() => boolean} frameworkOff
+   * @returns {() => void}
+   */
+  #installRuntimeContextSuppression(agent, frameworkOff) {
+    const systemPrompt = agent?.ctx?.systemPrompt
+    if (systemPrompt === undefined || systemPrompt === null || typeof systemPrompt !== 'object') return () => {}
+    if (typeof systemPrompt.suppressRuntimeContext !== 'function') return () => {}
+    if (typeof this.rt.ctx?.on !== 'function') return () => {}
+    // The host returns the exact Cordis effect disposer; it is also released
+    // automatically if the supervisor scope itself is torn down.
+    let release
+    let watcher
+    const stopWatcher = () => {
+      const off = watcher
+      watcher = undefined
+      if (off === undefined) return
+      try { off() } catch { /* ignore */ }
+    }
+    const arm = () => {
+      if (release !== undefined) return
+      try {
+        const result = systemPrompt.suppressRuntimeContext()
+        if (typeof result === 'function') release = result
+      } catch (error) {
+        this.rt.log('warn', `could not suppress supervisor runtime context: ${String(error?.message ?? error)}`)
+      }
+    }
+    const disarm = () => {
+      const current = release
+      release = undefined
+      if (current === undefined) return
+      try { current() } catch { /* ignore */ }
+    }
+    const reconcile = () => {
+      if (frameworkOff()) arm()
+      else disarm()
+    }
+    // Follow loader/volatile-update for the lifetime of the attachment so the
+    // suppressor arms/disarms on every live toggle in both directions.
+    const off = subscribe(this.rt.ctx, DSH_EVENTS.loaderVolatileUpdate, () => {
+      try { reconcile() } catch (error) {
+        this.rt.log('warn', `runtime-context suppression reconcile failed: ${String(error?.message ?? error)}`)
+      }
+    })
+    watcher = () => { if (typeof off === 'function') off() }
+    if (frameworkOff()) arm()
+    return () => {
+      stopWatcher()
+      disarm()
+    }
+  }
+
   #attachAgent(agent) {
     if (this.rt.attachments.has(agent)) return
     try {
@@ -408,14 +473,31 @@ export class SupervisorSessionService {
           interpolate: false,
           retirement: 'QQ 总控插件已停用，其操作规则和总控工具不再适用。',
         })
+        // Supervisor-only presentation switch (volatile frameworkPromptEnabled).
+        // Read live on every assembly so a settings save applies from the next
+        // model step without re-attaching. Default true keeps DSH's framework
+        // sections (the original slimSupervisorPromptAssembly behaviour).
+        const frameworkOff = () => this.rt.config.frameworkPromptEnabled === false
         const offCuaPrompt = typeof agent.ctx.on === 'function'
           ? subscribe(agent.ctx, DSH_EVENTS.systemPromptAssemble, async (_assembly, context, next) => {
             const assembly = await next()
-            return slimSupervisorPromptAssembly(assembly, context, agent)
+            return slimSupervisorPromptAssembly(assembly, context, agent, { frameworkOff: frameworkOff() })
           }, { prepend: true })
           : undefined
+        // Optional runtime contexts (cwd, time, ...) are non-required by
+        // default; suppressRuntimeContext() removes them for the supervisor
+        // scope only and is independent of other agents/sessions. Required
+        // contexts (e.g. cwd when the Host mounts it with required:true) are
+        // restored by refreshContext() and cannot be removed by this call.
+        let offRuntimeContext = () => {}
+        try {
+          offRuntimeContext = this.#installRuntimeContextSuppression(agent, frameworkOff)
+        } catch (error) {
+          this.rt.log('warn', `could not install supervisor runtime-context suppression: ${String(error?.message ?? error)}`)
+        }
         const offToolSurface = installSupervisorToolSurfaceOverlay(agent.ctx.tools, agent)
         return () => {
+          try { offRuntimeContext?.() } catch { /* ignore */ }
           try { offCuaPrompt?.() } catch { /* ignore */ }
           try { offToolSurface?.() } catch { /* ignore */ }
           try { offPersona?.() } catch { /* ignore */ }

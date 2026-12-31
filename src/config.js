@@ -36,6 +36,7 @@ export const DEFAULT_CONFIG = {
   operatingPrompt: DEFAULT_OPERATING_PROMPT,
   memoryPrompt: DEFAULT_MEMORY_PROMPT,
   memoryInjectEnabled: false,
+  frameworkPromptEnabled: true,
   provider: '',
   model: '',
   digestIntervalMs: 300_000,
@@ -171,6 +172,8 @@ export const Config = z.object({
     .description('Live memory-section template appended to the operating prompt when memoryInjectEnabled is true. {{memory}} marks where MEMORY.md goes; blank disables the section.'),
   memoryInjectEnabled: z.boolean().default(DEFAULT_CONFIG.memoryInjectEnabled).volatile()
     .description('Inject the full MEMORY.md block into the operating prompt on every model step. Default false (off): MEMORY.md is not injected every turn; the supervisor relies on automatic recall plus manual qq_memory read/search. Set true to restore the previous behavior: the whole block bounded by memoryPromptMaxBytes is appended each turn through the memoryPrompt template. Only the system-prompt injection is gated: automatic memory recall, thought-side send recall and manual qq_memory read/search keep working either way. Volatile: toggling applies without reload.'),
+  frameworkPromptEnabled: z.boolean().default(DEFAULT_CONFIG.frameworkPromptEnabled).volatile()
+    .description('Supervisor-only switch for the DSH framework system-prompt layer. Default true: the supervisor keeps the current behaviour and receives every DSH framework section. Set false to withdraw the whole framework layer from the QQ supervisor only: every section it does not own (its persona prefix and operating prompt) is emptied with empty text (so DSH supersedes previously admitted instructions), runtime contexts are suppressed and cleared (including the working-directory context), and no compensating rule text is added. Other DSH sessions and agents are unaffected. Volatile: toggling applies from the next model step without reload.'),
   provider: z.string().default(DEFAULT_CONFIG.provider).volatile().description('Optional model provider for a freshly created or fork-migrated supervisor session. Existing supervisor sessions keep their current model across plugin reloads. Volatile: applies to future created/forked sessions without reload.'),
   model: z.string().default(DEFAULT_CONFIG.model).volatile().description('Optional model id for a freshly created or fork-migrated supervisor session. Existing supervisor sessions keep their current model across plugin reloads. Volatile: applies to future created/forked sessions without reload.'),
   digestIntervalMs: z.number().step(1).min(1_000).max(86_400_000).default(DEFAULT_CONFIG.digestIntervalMs).volatile()
@@ -409,6 +412,7 @@ export function resolveConfig(input) {
     styleMaxChars: Number(get('styleMaxChars', defaults.styleMaxChars)),
     styleMaxConsecutiveText: Number(get('styleMaxConsecutiveText', defaults.styleMaxConsecutiveText)),
     memoryInjectEnabled: get('memoryInjectEnabled', defaults.memoryInjectEnabled) === true,
+    frameworkPromptEnabled: get('frameworkPromptEnabled', defaults.frameworkPromptEnabled) !== false,
     memoryPromptMaxBytes: Number(get('memoryPromptMaxBytes', defaults.memoryPromptMaxBytes)),
     memoryMaxBytes: Number(get('memoryMaxBytes', defaults.memoryMaxBytes)),
     memoryEmbeddingModelDir: String(get('memoryEmbeddingModelDir', defaults.memoryEmbeddingModelDir) ?? '').trim() || defaults.memoryEmbeddingModelDir,
@@ -697,6 +701,7 @@ export function resolveConfig(input) {
   liveBool('apiEmbeddingEnabled', true)
   liveBool('jevEnabled', true)
   liveBool('memoryInjectEnabled', true)
+  liveBool('frameworkPromptEnabled')
   liveBool('localEmbeddingEnabled')
   liveBool('mediaDownloadAmbient', true)
   liveTrimmedString('localDocsDir', true)

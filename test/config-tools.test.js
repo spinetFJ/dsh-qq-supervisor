@@ -252,6 +252,7 @@ const VOLATILE_BOOL_FIELDS = [
   'stickerEmbeddingEnabled',
   'sessionCompletionNotify',
   'memoryInjectEnabled',
+  'frameworkPromptEnabled',
 ]
 const VOLATILE_STRING_DEFAULT_FIELDS = [
   'localDocsDir',
@@ -626,6 +627,48 @@ test('memoryInjectEnabled is a volatile strict-true default-off switch read live
   assert.equal(independent.memoryPromptMaxBytes, 8_192)
   assert.equal(independent.memoryMaxBytes, 262_144)
   assert.equal(Config.dict.memoryPromptMaxBytes.meta.default, 8_192)
+})
+
+test('frameworkPromptEnabled is a volatile default-on supervisor-only switch read live', () => {
+  const validated = Config({})
+  assert.equal(Config.dict.frameworkPromptEnabled.meta.volatile, true, 'frameworkPromptEnabled is volatile')
+  assert.equal(Config.dict.frameworkPromptEnabled.meta.default, true, 'the DSH framework prompt layer stays on by default')
+  assert.equal(typeof validated.frameworkPromptEnabled.get, 'function', 'validates to a live holder')
+  assert.equal(validated.frameworkPromptEnabled.get(), true, 'the validated default holder reads true')
+  assert.match(Config.dict.frameworkPromptEnabled.meta.description, /supervisor-only/i)
+  assert.match(Config.dict.frameworkPromptEnabled.meta.description, /other DSH sessions and agents are unaffected/i)
+  assert.match(Config.dict.frameworkPromptEnabled.meta.description, /Volatile/i)
+
+  // Eager path: default-on, only an explicit false turns the layer off.
+  assert.equal(resolveConfig({}).frameworkPromptEnabled, true, 'default on')
+  assert.equal(resolveConfig({ frameworkPromptEnabled: undefined }).frameworkPromptEnabled, true, 'absent means default-on')
+  assert.equal(resolveConfig({ frameworkPromptEnabled: null }).frameworkPromptEnabled, true, 'null means default-on')
+  assert.equal(resolveConfig({ frameworkPromptEnabled: true }).frameworkPromptEnabled, true)
+  assert.equal(resolveConfig({ frameworkPromptEnabled: false }).frameworkPromptEnabled, false, 'explicit false turns the layer off')
+  for (const loose of ['false', 'yes', 0, 1, {}, []]) {
+    assert.equal(resolveConfig({ frameworkPromptEnabled: loose }).frameworkPromptEnabled, true, `plain ${JSON.stringify(loose)} is not an explicit off`)
+  }
+
+  // Live holder: re-read on each access; undefined/non-boolean means default-on.
+  let enabled = false
+  const live = resolveConfig({ frameworkPromptEnabled: { get: () => enabled } })
+  assert.equal(live.frameworkPromptEnabled, false, 'reads the live holder')
+  enabled = true
+  assert.equal(live.frameworkPromptEnabled, true, 're-reads on each access')
+  enabled = false
+  assert.equal(live.frameworkPromptEnabled, false, 'flips back live')
+  for (const loose of [undefined, null, 'yes', 1, 'true', {}, []]) {
+    enabled = loose
+    assert.equal(live.frameworkPromptEnabled, true, `live ${String(loose)} means default-on unless strictly false`)
+  }
+  enabled = false
+  assert.equal(live.frameworkPromptEnabled, false)
+
+  // The switch is independent from memoryInjected and from the tool surfaces.
+  const independent = resolveConfig({ frameworkPromptEnabled: false, memoryInjectEnabled: true })
+  assert.equal(independent.frameworkPromptEnabled, false)
+  assert.equal(independent.memoryInjectEnabled, true)
+  assert.equal(resolveConfig({}).memoryInjectEnabled, false, 'memoryInjectEnabled default is unchanged')
 })
 
 test('buildTools returns every supervisor tool with valid raw definitions', () => {

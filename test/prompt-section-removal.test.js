@@ -6,6 +6,7 @@ import {
 } from '../src/cua-guidance-v1.js'
 import {
   REMOVED_SUPERVISOR_SECTIONS,
+  SUPERVISOR_OWN_SECTION_NAMES,
   WITHDRAWN_SUPERVISOR_SECTIONS,
   slimSupervisorPromptAssembly,
 } from '../src/supervisor-surface.js'
@@ -125,6 +126,47 @@ test('section removal is supervisor-only; another agent keeps all DSH sections i
     'harness:identity',
   ])
   assert.equal(result.sections.find(section => section.name === 'computer-use:dsh-cua').text, CUA_GUIDANCE_V1)
+})
+
+test('frameworkOff withdraws every non-supervisor section with empty text (not omitted) and clears contexts; other agents stay untouched', () => {
+  assert.deepEqual([...SUPERVISOR_OWN_SECTION_NAMES], ['deployment:persona-prefix', 'qq-supervisor:operating'])
+  const agent = { id: 'supervisor' }
+  const otherAgent = { id: 'ordinary' }
+  const assembly = snapshotAssembly()
+  assembly.contexts = [
+    { name: 'working-directory:current', text: 'Current working directory: "E:/work".', interpolate: false },
+    { name: 'time:now', text: 'now' },
+  ]
+  const original = assembly.sections.map(section => ({ ...section }))
+  const result = slimSupervisorPromptAssembly(assembly, { agent }, agent, { frameworkOff: true })
+  assert.equal(result.sections.length, SNAPSHOT.length, 'no section is omitted, so DSH can diff every previously admitted one')
+  assert.deepEqual(result.sections.map(section => section.name), original.map(section => section.name), 'order is untouched')
+  for (const section of result.sections) {
+    if (SUPERVISOR_OWN_SECTION_NAMES.has(section.name)) {
+      assert.ok(section.text.length > 0, `${section.name} keeps its text`)
+      continue
+    }
+    assert.equal(section.text, '', `${section.name} is withdrawn with empty text, not omitted`)
+    if (section.retire !== true) assert.equal(section.interpolate, false)
+  }
+  assert.deepEqual(result.contexts, [], 'presentation contexts (including cwd) are cleared for the supervisor')
+  // The live section objects are reused so DSH's admission diff sees empty text.
+  assert.equal(result.sections[0], assembly.sections[0])
+
+  // Another agent is not touched at all.
+  const otherAssembly = snapshotAssembly()
+  otherAssembly.contexts = [{ name: 'working-directory:current', text: 'Current working directory: "E:/other".', interpolate: false }]
+  const otherResult = slimSupervisorPromptAssembly(otherAssembly, { agent: otherAgent }, agent, { frameworkOff: true })
+  assert.equal(otherResult, otherAssembly)
+  assert.deepEqual(otherResult.sections.map(section => section.text), original.map(section => section.text), 'other agent keeps every framework section')
+  assert.equal(otherResult.contexts.length, 1, 'other agent keeps its runtime contexts')
+
+  // Default (frameworkOff absent/false) keeps the original blocklist behaviour.
+  const defaultAssembly = snapshotAssembly()
+  defaultAssembly.contexts = [{ name: 'working-directory:current', text: 'cwd' }]
+  const defaultResult = slimSupervisorPromptAssembly(defaultAssembly, { agent }, agent)
+  assert.equal(defaultResult.sections.length, SNAPSHOT.length - 5)
+  assert.equal(defaultResult.contexts.length, 1, 'default keeps runtime contexts')
 })
 
 test('section removal does not change section order or touch non-targeted sections', () => {
