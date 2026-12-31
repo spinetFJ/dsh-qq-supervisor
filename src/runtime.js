@@ -10,8 +10,9 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import { OneBotClient } from './onebot/client.js'
 import { normalizeMessageEvent, normalizePokeEvent } from './onebot/records.js'
-import { buildDigestEnvelope, buildMessageEnvelope, selectDigestPrefix } from './lib/envelope.js'
+import { buildDigestEnvelope, buildMessageEnvelope, parseDigestMessages, selectDigestPrefix } from './lib/envelope.js'
 import { buildGroupMentionBody, takeGroupMentionContext } from './group-mention-context.js'
+import { JevDecisionClient, jevHit } from './jev-decision.js'
 import { publicAttachment } from './lib/attachment.js'
 import { parseChatKey } from './lib/keys.js'
 import { opaqueQqId, positiveNumericId } from './lib/qq-ids.js'
@@ -93,6 +94,39 @@ export { QQ_PERSONA_PREFIX_ORDER, QQ_OPERATING_PROMPT_ORDER } from './prompt.js'
 
 function compact(value) {
   return Object.fromEntries(Object.entries(value).filter(([, entry]) => entry !== undefined))
+}
+
+/**
+ * Window bounds carried by a <qq-digest window_start="…" window_end="…"> tag,
+ * forwarded to the jev decision state. Empty strings when absent.
+ * @param {string} text
+ */
+function extractDigestWindow(text) {
+  const raw = String(text ?? '')
+  const tag = /<qq-digest\b([^>]*)>/.exec(raw)
+  const attrs = tag === null ? '' : tag[1]
+  const read = name => {
+    const match = new RegExp(`(?:^|\\s)${name}="([^"]*)"`).exec(attrs)
+    return match === null ? '' : match[1]
+  }
+  return { window_start: read('window_start'), window_end: read('window_end') }
+}
+
+/**
+ * Belt-and-braces scrub for jev log lines: JevError messages are already
+ * scrubbed by the client, but the runtime must never echo the API key either
+ * way. Unscoped (no dependency on the error object) so it is safe on strings.
+ * @param {string} message
+ * @param {string} apiKey
+ */
+function scrubJevSecret(message, apiKey) {
+  let text = String(message ?? '')
+  if (typeof apiKey === 'string' && apiKey.length > 0) {
+    const bearer = `Bearer ${apiKey}`
+    if (bearer !== apiKey) text = text.split(bearer).join('Bearer [REDACTED]')
+    text = text.split(apiKey).join('[REDACTED]')
+  }
+  return text.length > 700 ? `${text.slice(0, 700)}…` : text
 }
 
 export class QQSupervisorRuntime {
@@ -182,6 +216,12 @@ export class QQSupervisorRuntime {
     this.lastAutoMemoryRecall = undefined
     this.lastAutoHistoryRecall = undefined
     this.lastAutoMemeRecall = undefined
+    // Outcome of the most recent jev digest-gate decision (undefined until the
+    // gate has run at least once): { outcome: 'wake'|'filtered'|'error'|'timeout', score?, at }.
+    this.lastJevDecision = undefined
+    // Fingerprint of the last jev configuration that was enabled but incomplete;
+    // the warn is emitted once per distinct fingerprint, never every digest tick.
+    this.lastJevIncompleteWarn = undefined
     this.offSelfReloadGuard = undefined
     this.reloadPaused = false
     this.lastSelfReloadGuard = undefined
@@ -246,6 +286,15 @@ export class QQSupervisorRuntime {
     if (typeof fn === 'function') {
       try { fn.call(logger, '[qq-supervisor]', ...args) } catch { /* logging must never break work */ }
     }
+  }
+
+  /**
+   * Outcome of the most recent jev digest-gate decision (public getter over
+   * lastJevDecision, which tests and dsh_status may also read directly).
+   * @returns {{ outcome: 'wake'|'filtered'|'error'|'timeout', score?: number, at: number } | undefined}
+   */
+  getLastJevDecision() {
+    return this.lastJevDecision
   }
 
   /**
@@ -1522,6 +1571,14 @@ export class QQSupervisorRuntime {
         }))
         continue
       }
+      if (item.kind === 'digest') {
+        // jev wake gate: only 5-minute group digests are scored. Immediate
+        // messages, reminders, approvals and other notices never pass here.
+        const gate = await this.#gateDigestItem(item)
+        if (gate.outcome === 'filtered') continue
+        if (gate.outcome === 'wake' && this.stopping) return
+        if (gate.outcome === 'wake') item.text = gate.text
+      }
       try {
         const live = lookupService(this.ctx, 'agents')?.get?.(this.sessionId)
         if (item.kind === 'immediate' && item.interrupt === true) {
@@ -1597,6 +1654,82 @@ export class QQSupervisorRuntime {
       this.schedulePump()
     }, 3_000)
     this.retryTimer.unref?.()
+  }
+
+  /**
+   * jev digest gate. Only called for `item.kind === 'digest'`.
+   *
+   * - jev off, or enabled but baseUrl/model/key incomplete: skip (no fetch).
+   *   Incomplete configuration warns once per distinct config fingerprint and
+   *   lets the digest through unchanged.
+   * - Digest with no parseable <qq-message> records: let through, no fetch.
+   * - Score >= jevScoreThreshold: wake. Returns the decision header plus the
+   *   original digest text; the caller puts it into item.text before the
+   *   normal prompt path (auto recall / mode queue unchanged).
+   * - Score below threshold: remove the digest item from the durable inbox and
+   *   return 'filtered' (the original #pumpLoop body is skipped; the history
+   *   archive is written earlier when the message was ingested, never here).
+   * - Error/timeout: fail open (return 'skip'); the digest text is untouched.
+   *
+   * Every path updates lastJevDecision and never throws.
+   * @param {{ id?: string, kind: string, text?: string, createdAt?: number }} item
+   * @returns {Promise<{ outcome: 'wake', text: string } | { outcome: 'filtered' | 'skip' }>}
+   */
+  async #gateDigestItem(item) {
+    if (this.config.jevEnabled !== true) return { outcome: 'skip' }
+    const baseUrl = String(this.config.jevBaseUrl ?? '').trim()
+    const model = String(this.config.jevModel ?? '').trim()
+    const apiKey = String(this.config.jevKey ?? '').trim()
+    if (baseUrl.length === 0 || model.length === 0 || apiKey.length === 0) {
+      const fingerprint = JSON.stringify({ baseUrl, model, hasKey: apiKey.length > 0 })
+      if (this.lastJevIncompleteWarn !== fingerprint) {
+        this.lastJevIncompleteWarn = fingerprint
+        this.log('warn', 'jev: jevEnabled is on but jevBaseUrl/jevModel/jevKey is incomplete; digest gate skipped and digests pass through unchanged')
+      }
+      return { outcome: 'skip' }
+    }
+    const records = parseDigestMessages(item.text)
+    if (records.length === 0) return { outcome: 'skip' }
+    const timeoutMs = Number(this.config.jevTimeoutMs)
+    const threshold = Number(this.config.jevScoreThreshold)
+    const window = extractDigestWindow(item.text)
+    const now = new Date().toISOString()
+    let decision
+    try {
+      const client = new JevDecisionClient({
+        baseUrl,
+        model,
+        apiKey,
+        timeoutMs: Number.isFinite(timeoutMs) ? timeoutMs : undefined,
+        fetchImpl: this.fetchImpl,
+      })
+      decision = await client.decide({
+        messages: records,
+        windowStart: window.window_start,
+        windowEnd: window.window_end,
+        now,
+      })
+    } catch (error) {
+      const code = String(error?.code ?? '')
+      const timeout = code === 'JEV_TIMEOUT'
+      this.lastJevDecision = { outcome: timeout ? 'timeout' : 'error', at: Date.now() }
+      this.log('warn', `jev digest gate ${timeout ? 'timed out' : 'failed'} (${code || 'JEV_FAILED'}); failing open and waking the supervisor with the original digest: ${scrubJevSecret(String(error?.message ?? error), apiKey)}`)
+      return { outcome: 'skip' }
+    }
+    const score = typeof decision?.score === 'number' ? decision.score : Number.NaN
+    const at = Date.now()
+    if (jevHit(score, threshold)) {
+      const text = `本轮jev判断需要回复（jev 置信度 ${score.toFixed(2)}），消息摘要如下：\n` + item.text
+      this.lastJevDecision = { outcome: 'wake', score, at }
+      this.log('info', `jev digest gate: wake (score ${score.toFixed(2)} >= ${threshold})`)
+      return { outcome: 'wake', text }
+    }
+    await this.domain.table('inbox').update(INBOX_KEY, current => ({
+      items: current.items.filter(candidate => candidate.id !== item.id),
+    }))
+    this.lastJevDecision = { outcome: 'filtered', score, at }
+    this.log('info', `jev digest gate: filtered (score ${Number.isFinite(score) ? score.toFixed(2) : 'n/a'} < ${threshold}); digest item dropped without waking, history archive unaffected`)
+    return { outcome: 'filtered' }
   }
 
   // -------------------------------------------------------------------------

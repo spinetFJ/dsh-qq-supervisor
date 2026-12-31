@@ -189,6 +189,13 @@ DSH 的本地包在 profile 中登记，DSH Desktop（如 `desktop` profile）�
 | `localDocsDir` / `localDocsFiles` | `资料` / `[]`（本分发版） | 按需本地笔记索引的目录/额外文件；不进入系统提示。需要可改 `localDocsFiles: ["你的笔记.md"]` |
 | `persona*`、`operatingPrompt`、`memoryPrompt`、`*MaxBytes` | 见设置页 / `src/config.js` | 人格槽位、操作规则、记忆模板与大小限制；设置页保存后即时生效（不需要重载） |
 | `autoAcceptGroupInvites`、`sessionCompletionNotify`、超时等 | 见 `src/config.js` | 默认值通常可用；按需收紧 |
+| `jevEnabled` | `false` | 百炼 jev 自定义决策服务闸门（仅对群摘要）：开启且 `jevBaseUrl`/`jevModel`/`jevKey` 全配齐时，每个 5 分钟摘要先问 jev「是否需要回复」。命中（置信度 ≥ `jevScoreThreshold`）才唤醒总控，并在摘要前附加判断结果；未命中则丢弃该条摘要、不唤醒模型（聊天归档不受影响，消息仍可用 `qq_chat search` 查到）。请求失败/超时 fail-open 照常唤醒。关闭或配置不完整时行为与未接入 jev 完全一致。即时生效，无需重载 |
+| `jevBaseUrl` | 空 | jev 服务的**完整端点 URL**（如百炼 `…/systemone` 端点），原样 POST，不补路径、不改写。留空 = 不启用闸门 |
+| `jevModel` | 空 | 请求体里的 `model`。留空 = 不启用闸门 |
+| `jevKey` | 空 | 百炼按量付费 API key（`sk-ws-…`），只放在 `Authorization: Bearer` 请求头；**write-only**：设置页掩码显示，留空保存保留旧值，不写入日志或错误消息。留空 = 不启用闸门 |
+| `jevTimeoutMs` | `10000` | 单次 jev 判断超时（1000–120000ms）。超时按 fail-open 放行原摘要 |
+| `jevScoreThreshold` | `0.5` | 命中阈值（0–1，浮点支持）：置信度 ≥ 阈值才唤醒；等于阈值也算命中 |
+| `autoAcceptGroupInvites`、`sessionCompletionNotify`、超时等 | 见 `src/config.js` | 默认值通常可用；按需收紧 |
 
 ## 6. 对另一个 agent：怎么确认它真的在工作
 
@@ -227,6 +234,7 @@ DSH 的本地包在 profile 中登记，DSH Desktop（如 `desktop` profile）�
 | 记忆语义索引 | 与 historyFile 同目录的 `memory-semantic-index.json` | 从 MEMORY.md 派生的 chunk/embedding 索引，可重建；含记忆片段，私人数据 |
 | 聊天归档语义索引 | 与 historyFile 同目录的 `history-semantic-index.sqlite` | 从 SQLite 聊天归档派生的 chunk/embedding 索引（WAL、按 rowid 增量），可重建；含完整消息原文/元数据，私人数据 |
 | 群管理审计 | 与 historyFile 同目录的 `group-admin-audit.jsonl` | 群管理变更/失败记录，可能含 QQ/群号、摘要 |
+| jev 决策服务请求 | 远端 `jevBaseUrl`（可选，默认关闭） | 开启 `jevEnabled` 后，每个群摘要批次会把该批消息（chat、chat_name、sender、sender_id、time、text）与时间窗发送到你配置的 jev 端点做「是否需要回复」判断；不写本地文件、不落盘。**群聊原文会离开本机**，只对自己信任的端点开启。消息仍照常进 `history.sqlite` 归档 |
 | 共享 Qwen 模型与表情向量索引 | `E:/models/qq-sticker-qwen3vl`（模型）、`E:/models/qq-sticker-vl/venv`（Python/GPU 环境）、`E:/models/qq-sticker-vl/sticker-index.json`（表情派生缓存）——均为可配置路径示例 | 不随包分发；同一模型/worker 也服务 send recall 文本侧和 QQ 图梗库。表情向量缓存只含表情文件哈希与向量，可由缓存图片和模型重建，可安全删除 |
 | send recall 的 VL 文本索引 | `stickerEmbeddingIndexFile` 同目录的 `send-recall-memory-vl-index.json`、`send-recall-slang-vl-index.json`（默认示例 `E:/models/qq-sticker-vl`） | 从 MEMORY.md/群梗表派生，含记忆片段、2048 维向量，私人数据，可删除重建；与手动 BGE 索引分离 |
 | QQ 图梗库 | `memeGalleryDir` 下的 `images/`、`gallery.json`、`meme-vector-index.json`（默认示例 `E:/models/qq-meme-gallery`） | 独立于 `.qq-stickers`；图片/元数据/向量都含私聊或群聊私人数据，**不要打进分发包**；可从原始聊天归档与图片重建 |

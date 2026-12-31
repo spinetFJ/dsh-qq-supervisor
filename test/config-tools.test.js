@@ -482,6 +482,78 @@ test('API embedding settings are volatile, secret-marked and read live', () => {
   assert.equal(liveAll.apiEmbeddingBatchSize, 2_048, 'batch size clamps high')
 })
 
+test('jev decision settings are volatile, secret-marked and read live', () => {
+  const validated = Config({})
+  for (const key of [
+    'jevEnabled', 'jevBaseUrl', 'jevModel', 'jevKey', 'jevTimeoutMs', 'jevScoreThreshold',
+  ]) {
+    assert.equal(Config.dict[key].meta.volatile, true, `${key} is volatile`)
+    assert.equal(typeof validated[key].get, 'function', `${key} validates to a live holder`)
+  }
+  // Key: secret role, never a non-empty default; plaintext is resolved on read
+  // for the in-process client while the settings surface masks it.
+  assert.equal(Config.dict.jevKey.meta.role, 'secret')
+  assert.equal(Config.dict.jevKey.meta.default, '')
+  assert.equal(Config.dict.jevKey.meta.volatile, true)
+  assert.equal(resolveConfig({}).jevKey, '')
+  let key = '  sk-ws-live-value  '
+  const live = resolveConfig({ jevKey: { get: () => key } })
+  assert.equal(live.jevKey, 'sk-ws-live-value', 'resolved config exposes the plaintext key for the jev client')
+  key = ''
+  assert.equal(live.jevKey, '', 'key re-reads the live holder')
+
+  // Defaults: disabled, no endpoint/model/key, 10s timeout, 0.5 threshold.
+  const defaults = resolveConfig({})
+  assert.equal(defaults.jevEnabled, false)
+  assert.equal(defaults.jevBaseUrl, '')
+  assert.equal(defaults.jevModel, '')
+  assert.equal(defaults.jevTimeoutMs, 10_000)
+  assert.equal(defaults.jevScoreThreshold, 0.5)
+  assert.equal(Config.dict.jevEnabled.meta.default, false)
+  assert.equal(Config.dict.jevTimeoutMs.meta.default, 10_000)
+  assert.equal(Config.dict.jevScoreThreshold.meta.default, 0.5)
+  assert.equal(resolveConfig({ jevEnabled: 'yes' }).jevEnabled, false, 'only literal true enables jev')
+  assert.equal(resolveConfig({ jevEnabled: true }).jevEnabled, true)
+
+  // Live switches: enabled is strict-true, base URL/model/key are trimmed,
+  // timeout clamps (integer), threshold keeps its float and clamps to 0..1.
+  let enabled = false
+  let baseUrl = '  https://bailian.example.test/api/v1/systemone  '
+  let model = '  jev-model-a  '
+  let timeoutMs = 60_000
+  let threshold = 0.75
+  const liveAll = resolveConfig({
+    jevEnabled: { get: () => enabled },
+    jevBaseUrl: { get: () => baseUrl },
+    jevModel: { get: () => model },
+    jevKey: { get: () => key },
+    jevTimeoutMs: { get: () => timeoutMs },
+    jevScoreThreshold: { get: () => threshold },
+  })
+  assert.equal(liveAll.jevEnabled, false)
+  enabled = 'yes'
+  assert.equal(liveAll.jevEnabled, false, 'non-boolean truthy is not enabled')
+  enabled = true
+  assert.equal(liveAll.jevEnabled, true)
+  assert.equal(liveAll.jevBaseUrl, 'https://bailian.example.test/api/v1/systemone', 'endpoint URL is trimmed but not rewritten')
+  assert.equal(liveAll.jevModel, 'jev-model-a')
+  assert.equal(liveAll.jevTimeoutMs, 60_000)
+  threshold = 0.37
+  assert.equal(liveAll.jevScoreThreshold, 0.37, 'float threshold is preserved, not truncated')
+  threshold = 0.5
+  assert.equal(liveAll.jevScoreThreshold, 0.5)
+  threshold = 2
+  assert.equal(liveAll.jevScoreThreshold, 1, 'threshold clamps high')
+  threshold = -0.2
+  assert.equal(liveAll.jevScoreThreshold, 0, 'threshold clamps low')
+  timeoutMs = 10
+  assert.equal(liveAll.jevTimeoutMs, 1_000, 'timeout clamps low')
+  timeoutMs = 999_999
+  assert.equal(liveAll.jevTimeoutMs, 120_000, 'timeout clamps high')
+  timeoutMs = 12_345.9
+  assert.equal(liveAll.jevTimeoutMs, 12_345, 'timeout truncates to an integer')
+})
+
 test('local embedding switch is a volatile default-on boolean read live', () => {
   const validated = Config({})
   assert.equal(Config.dict.localEmbeddingEnabled.meta.volatile, true, 'localEmbeddingEnabled is volatile')

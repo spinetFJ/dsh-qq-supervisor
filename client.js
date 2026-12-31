@@ -100,6 +100,13 @@ window.__ModuleLoader__.load({
       reactionSyncEnabled: { type: 'boolean', def: true },
       autoAcceptGroupInvites: { type: 'boolean', def: true },
       remindMissingSend: { type: 'boolean', def: true },
+      // jev decision wake (cloud judge of the 5-minute digest; hit -> LLM wake)
+      jevEnabled: { type: 'boolean', def: false },
+      jevBaseUrl: { type: 'text', def: '' },
+      jevModel: { type: 'text', def: '' },
+      jevKey: { type: 'text', def: '', secret: true },
+      jevTimeoutMs: { type: 'number', def: 10000, min: 1000, max: 120000, integer: true },
+      jevScoreThreshold: { type: 'number', def: 0.5, min: 0, max: 1 },
       fileSendMaxBytes: { type: 'number', def: 104857600, min: 1024, max: 2147483648, integer: true },
       fileSendTimeoutMs: { type: 'number', def: 120000, min: 5000, max: 1800000, integer: true },
       styleGateEnabled: { type: 'boolean', def: false },
@@ -186,6 +193,7 @@ window.__ModuleLoader__.load({
       {
         id: 'behavior',
         fields: ['digestIntervalMs', 'digestAfterSendIntervalMs', 'digestMaxBytes', 'pokeDebounceMs', 'maxMessageChars',
+          'jevEnabled', 'jevBaseUrl', 'jevModel', 'jevKey', 'jevTimeoutMs', 'jevScoreThreshold',
           'reactionSyncEnabled', 'autoAcceptGroupInvites', 'remindMissingSend', 'fileSendMaxBytes', 'fileSendTimeoutMs',
           'styleGateEnabled', 'styleMaxChars', 'styleMaxConsecutiveText'],
       },
@@ -368,6 +376,12 @@ window.__ModuleLoader__.load({
       behaviorSendGroup: '发送与提醒',
       styleGateGroup: '风格闸（可选硬限制）',
       styleGateGroupHint: '默认关闭。开启后超长文本（STYLE_TOO_LONG）和连续刷屏（STYLE_TOO_MANY）会被硬拦截。',
+      jevGroup: 'jev 决策唤醒（云端判断）',
+      jevWarning: '隐私提示：开启后，群摘要里的最近消息会发往下方配置的 endpoint 做是否回复的云端判断；只有命中才会唤醒 LLM（未命中不唤醒）。关闭 = 维持现状（群摘要按节奏无脑唤醒 LLM，不发送任何数据）。',
+      jevKeySet: '已配置密钥',
+      jevKeyUnset: '未配置密钥',
+      jevKeyHintSet: '已配置密钥（密文已由宿主脱敏）。留空保持不变；输入新值会覆盖旧密钥。',
+      jevKeyHintUnset: '尚未配置密钥。留空保持不变；输入后将保存为新的密钥。',
       accessHint: '四个名单都留空 = 不限制。deny 名单优先于 allow：先拒绝，再检查白名单。改动保存后立即生效。',
       recallSwitchGroup: '自动召回开关',
       recallAdvancedGroup: '高级调优',
@@ -418,6 +432,12 @@ window.__ModuleLoader__.load({
       field_styleGateEnabled: '启用风格闸',
       field_styleMaxChars: '单条文本字数上限',
       field_styleMaxConsecutiveText: '连续文本条数上限',
+      field_jevEnabled: '启用 jev 决策唤醒',
+      field_jevBaseUrl: 'jev 端点 URL（完整 /systemone 端点）',
+      field_jevModel: 'jev 模型名',
+      field_jevKey: 'jev 密钥',
+      field_jevTimeoutMs: 'jev 请求超时（毫秒）',
+      field_jevScoreThreshold: 'jev 命中分数阈值',
       field_memoryMaxBytes: 'MEMORY.md 大小上限（字节）',
       field_personaPromptMaxBytes: '人格注入提示词上限（字节）',
       field_personaMaxBytes: '人格编辑大小上限（字节）',
@@ -489,6 +509,12 @@ window.__ModuleLoader__.load({
       hint_styleGateEnabled: '默认关闭；开启后恢复可选的字数/连发硬闸。',
       hint_styleMaxChars: '豁免 URL 和文件路径后的计数上限，20–200。默认 40。',
       hint_styleMaxConsecutiveText: '同一会话连续文本条数上限，1–10；纯表情包和文件不计。默认 3。',
+      hint_jevEnabled: '总开关，默认关闭。关闭 = 现状：群摘要按节奏直接唤醒 LLM；开启 = 每次都先用 jev 判断这段摘要是否值得回复，命中才唤醒 LLM，未命中不唤醒。',
+      hint_jevBaseUrl: 'Workspace 专属主机上的完整 /systemone 端点 URL（例如 https://<workspace>.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/systemone），不要只填主机或 /v1 前缀。',
+      hint_jevModel: 'jev 决策模型名，例如 decision-model。',
+      hint_jevKey: '写入后由宿主保存并脱敏，读回时只显示是否已配置；控件留空保持不变（不会清空旧密钥），输入新值才会覆盖。',
+      hint_jevTimeoutMs: '单次 jev 判断请求的超时时间（毫秒），范围 1000–120000。默认 10000。',
+      hint_jevScoreThreshold: '命中分数阈值，范围 0–1，可填小数（如 0.65）。分数越高越保守，越少唤醒 LLM。默认 0.5。',
       hint_memoryMaxBytes: '记忆工具与工作区编辑接受的 MEMORY.md 字节上限；不控制系统提示注入量。默认 262144。',
       hint_personaPromptMaxBytes: '渲染进系统提示的人格前缀字节上限。默认 8192。',
       hint_personaMaxBytes: 'qq_persona 编辑与镜像文件接受的人格字节上限。默认 65536。',
@@ -704,6 +730,12 @@ window.__ModuleLoader__.load({
       behaviorSendGroup: 'Sending & reminders',
       styleGateGroup: 'Style gate (optional hard limits)',
       styleGateGroupHint: 'Off by default. When enabled, over-long text (STYLE_TOO_LONG) and consecutive-text floods (STYLE_TOO_MANY) are hard-blocked.',
+      jevGroup: 'jev decision wake (cloud judgment)',
+      jevWarning: 'Privacy: once enabled, the recent messages in a group digest are sent to the endpoint below for a cloud judgment on whether to reply; only a hit wakes the LLM (no hit, no wake). Off = current behavior: every digest wakes the LLM on schedule and no data is sent.',
+      jevKeySet: 'key configured',
+      jevKeyUnset: 'no key configured',
+      jevKeyHintSet: 'A key is configured (the Host redacts it). Leave blank to keep it; type a new value to replace it.',
+      jevKeyHintUnset: 'No key is configured yet. Leave blank to keep it unset; type a value to save one.',
       accessHint: 'All four lists empty = unrestricted. Deny lists win over allow lists: denial is checked first, then the allowlists. Changes apply immediately after saving.',
       recallSwitchGroup: 'Automatic recall switches',
       recallAdvancedGroup: 'Advanced tuning',
@@ -754,6 +786,12 @@ window.__ModuleLoader__.load({
       field_styleGateEnabled: 'Enable the style gate',
       field_styleMaxChars: 'Max characters per text',
       field_styleMaxConsecutiveText: 'Max consecutive texts',
+      field_jevEnabled: 'Enable jev decision wake',
+      field_jevBaseUrl: 'jev endpoint URL (full /systemone endpoint)',
+      field_jevModel: 'jev model',
+      field_jevKey: 'jev key',
+      field_jevTimeoutMs: 'jev request timeout (ms)',
+      field_jevScoreThreshold: 'jev hit-score threshold',
       field_memoryMaxBytes: 'MEMORY.md size limit (bytes)',
       field_personaPromptMaxBytes: 'Injected persona limit (bytes)',
       field_personaMaxBytes: 'Persona edit size limit (bytes)',
@@ -825,6 +863,12 @@ window.__ModuleLoader__.load({
       hint_styleGateEnabled: 'Off by default; enabling restores the optional length/consecutive hard gate.',
       hint_styleMaxChars: 'Counted limit after exempting URLs and file paths, 20–200. Default 40.',
       hint_styleMaxConsecutiveText: 'Consecutive text sends per chat, 1–10; pure stickers and files do not count. Default 3.',
+      hint_jevEnabled: 'Master switch, off by default. Off = current behavior: each group digest wakes the LLM on schedule. On = jev first judges whether the digest deserves a reply; only a hit wakes the LLM, no hit means no wake.',
+      hint_jevBaseUrl: 'The full /systemone endpoint URL on your workspace-dedicated host (e.g. https://<workspace>.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/systemone), not just the host or the /v1 prefix.',
+      hint_jevModel: 'jev decision model id, e.g. decision-model.',
+      hint_jevKey: 'Stored by the Host and redacted on read; the control only reports whether one is set. Leave blank to keep the stored key (never clears it); type a new value to replace it.',
+      hint_jevTimeoutMs: 'Timeout of one jev judgment request in milliseconds, 1000–120000. Default 10000.',
+      hint_jevScoreThreshold: 'Hit-score threshold, 0–1, decimals allowed (e.g. 0.65). Higher is more conservative and wakes the LLM less often. Default 0.5.',
       hint_memoryMaxBytes: 'MEMORY.md byte cap accepted by memory tools and workspace edits; does not control prompt injection. Default 262144.',
       hint_personaPromptMaxBytes: 'Byte cap of the persona prefix rendered into the system prompt. Default 8192.',
       hint_personaMaxBytes: 'Byte cap accepted by qq_persona edits and the mirror file. Default 65536.',
@@ -2100,12 +2144,18 @@ window.__ModuleLoader__.load({
       const secretSet = secret ? secretFieldSet(name, describeView) : null
       if (secret) {
         const configured = secretSet === true
+        // Badge copy is per-secret: apiEmbeddingKey keeps its original keys;
+        // any other secret field reuses the shared secret wording pattern
+        // with its own dictionary keys (`<prefix>KeySet` etc.).
+        const secretKeys = name === 'apiEmbeddingKey'
+          ? { set: 'apiEmbeddingKeySet', unset: 'apiEmbeddingKeyUnset', hintSet: 'apiEmbeddingKeyHintSet', hintUnset: 'apiEmbeddingKeyHintUnset' }
+          : { set: 'jevKeySet', unset: 'jevKeyUnset', hintSet: 'jevKeyHintSet', hintUnset: 'jevKeyHintUnset' }
         const stateText = secretSet === null
           ? ''
-          : t(configured ? 'apiEmbeddingKeySet' : 'apiEmbeddingKeyUnset')
+          : t(configured ? secretKeys.set : secretKeys.unset)
         const secretHint = secretSet === null
           ? hint
-          : `${t(configured ? 'apiEmbeddingKeyHintSet' : 'apiEmbeddingKeyHintUnset')} ${hint}`
+          : `${t(configured ? secretKeys.hintSet : secretKeys.hintUnset)} ${hint}`
         if (!editable) {
           return h(ValueField, {
             id,
@@ -2485,6 +2535,7 @@ window.__ModuleLoader__.load({
       const { ctx } = props
       const t = ctx.t
       const [gateOpen, setGateOpen] = React.useState(false)
+      const [jevOpen, setJevOpen] = React.useState(false)
       return h('div', { style: styles.section },
         h('h3', { style: styles.firstSectionHeading }, t('behaviorDigestGroup')),
         h(FieldGrid, { names: ['digestIntervalMs', 'digestAfterSendIntervalMs', 'digestMaxBytes', 'pokeDebounceMs'], ctx }),
@@ -2499,8 +2550,21 @@ window.__ModuleLoader__.load({
           notice: h('p', { style: styles.hint }, t('styleGateGroupHint')),
         },
         h(SwitchGroup, { names: ['styleGateEnabled'], ctx }),
-        h(FieldGrid, { names: ['styleMaxChars', 'styleMaxConsecutiveText'], ctx })))
-    }
+        h(FieldGrid, { names: ['styleMaxChars', 'styleMaxConsecutiveText'], ctx })),
+        h(FoldSection, {
+          id: 'qq-supervisor-jev-decision',
+          title: t('jevGroup'),
+          open: jevOpen,
+          onToggle: setJevOpen,
+          notice: h('p', { style: styles.warning, role: 'note' }, t('jevWarning')),
+        },
+        h('div', { style: { display: 'flex', flexDirection: 'column', gap: '14px' } },
+          h(BoundField, { name: 'jevEnabled', ctx }),
+          h(BoundField, { name: 'jevBaseUrl', ctx }),
+          h(BoundField, { name: 'jevModel', ctx }),
+          h(BoundField, { name: 'jevKey', ctx })),
+        h(FieldGrid, { names: ['jevTimeoutMs', 'jevScoreThreshold'], ctx })))
+  }
 
     /** Access tab: four QQ id list editors. */
     function AccessTab(props) {

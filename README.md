@@ -138,6 +138,7 @@ allowGroups: ["20002"]       # 可信群
 | `sendRecall*` / `autoMemoryRecall*` / `autoHistoryRecall*` / `autoMemeRecall*` | 见源码 schema | 各类召回的开关 / 阈值 / 条数 / 预算 / 超时 |
 | `historyFile` | `<DSH_HOME>/qq-supervisor/history.sqlite` | 聊天归档位置（相对路径基于 DSH_HOME） |
 | `remindMissingSend` ⚡ / `styleGateEnabled` ⚡ | `true` / `false` | 补发提醒 / 文字风格硬闸 |
+| `jevEnabled` / `jevBaseUrl` / `jevModel` / `jevKey` / `jevTimeoutMs` / `jevScoreThreshold` ⚡ | `false` / 空 / 空 / 空 / `10000` / `0.5` | 百炼 jev 自定义决策服务闸门：仅对群摘要（digest）判断是否唤醒总控。`jevBaseUrl` 填**完整端点 URL**（原样 POST，不补路径）；`jevKey` 为百炼按量付费 Bearer key（write-only，设置页掩码，留空保存保留原值，不写日志/错误消息）。全部配齐且开启时：置信度 ≥ `jevScoreThreshold` 才唤醒，并在摘要正文前附「本轮jev判断需要回复（jev 置信度 X.XX）」+ 原消息摘要；低于阈值则丢弃该摘要、不唤醒（聊天归档不受影响）；请求超时/报错 fail-open 放行原文。缺任一项等同关闭。私聊 / 群 @ / 审批 / 提醒不经过 jev。**隐私**：开启后每个摘要批次都会把群消息（chat、发送者 id/昵称、正文、时间窗）发到所配置的远端 jev 端点，请只对自己信任的端点开启。⚡ 均可在设置页即时修改、无需重载 |
 
 完整配置表与部署细节见 [AGENT_DEPLOYMENT.md](AGENT_DEPLOYMENT.md)。
 

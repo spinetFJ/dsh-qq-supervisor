@@ -177,3 +177,79 @@ export function selectDigestPrefix(records, maxBytes, windowStartMs, windowEndMs
     bytes,
   }
 }
+
+/**
+ * Reverse of buildDigestEnvelope for the jev wake gate: recover the message
+ * records from a `<qq-digest>` (or single `<qq-message>`) envelope so they can
+ * be sent to the decision service as structured state. Mirrors the attributes
+ * buildMessageEnvelope writes (chat, chat_name, sender_id, sender_name, time,
+ * addressed by omission) and unescapes the body text. Attachment and reaction
+ * child blocks are dropped; malformed input yields an empty list, never a
+ * throw.
+ *
+ * @param {string} text
+ * @returns {{chat: string, chat_name: string, sender: string, sender_id: string, time: string, text: string}[]}
+ */
+export function parseDigestMessages(text) {
+  try {
+    const raw = String(text ?? '')
+    const messages = []
+    for (const match of raw.matchAll(/<qq-message\b([^>]*)>([\s\S]*?)<\/qq-message>/g)) {
+      const attributes = match[1]
+      // Each child block is written as `\n<qq-attachments>…</qq-attachments>`
+      // inside the `\n{text}…\n` wrapper, so remove the block together with
+      // its leading newline and only the wrapper newlines remain.
+      const body = match[2]
+        .replace(/\n?<qq-attachments>[\s\S]*?<\/qq-attachments>/g, '')
+        .replace(/\n?<qq-reactions>[\s\S]*?<\/qq-reactions>/g, '')
+      messages.push({
+        chat: readXmlAttribute(attributes, 'chat'),
+        chat_name: readXmlAttribute(attributes, 'chat_name'),
+        sender: readXmlAttribute(attributes, 'sender_name'),
+        sender_id: readXmlAttribute(attributes, 'sender_id'),
+        time: readXmlAttribute(attributes, 'time'),
+        text: unescapeXmlElement(stripStructuralNewlines(baseBodyText(body))),
+      })
+    }
+    return messages
+  } catch {
+    return []
+  }
+}
+
+/** @param {string} raw @param {string} name */
+function readXmlAttribute(raw, name) {
+  const match = new RegExp(`(?:^|\\s)${name}="([^"]*)"`).exec(raw)
+  return match === null ? '' : unescapeXmlElement(match[1])
+}
+
+/**
+ * No attachment block and no stray markup remain in the body text: strip
+ * anything left between angle brackets so only the escaped message text is
+ * decoded. Wrapped so a throw can only surface as the caller's empty result.
+ * @param {string} body
+ */
+function baseBodyText(body) {
+  return String(body ?? '').replace(/<[^>]*>/g, '')
+}
+
+/**
+ * buildMessageEnvelope writes `<qq-message …>\n{text}\n</qq-message>` (and
+ * appends attachment/reaction blocks after the closing newline). Remove the
+ * one structural newline on each side so the recovered text is exactly the
+ * message body, not the envelope layout.
+ * @param {string} value
+ */
+function stripStructuralNewlines(value) {
+  return String(value ?? '').replace(/^\n/, '').replace(/\n$/, '')
+}
+
+/** @param {string} value */
+function unescapeXmlElement(value) {
+  return String(value ?? '')
+    .replaceAll('&lt;', '<')
+    .replaceAll('&gt;', '>')
+    .replaceAll('&quot;', '"')
+    .replaceAll('&apos;', "'")
+    .replaceAll('&amp;', '&')
+}

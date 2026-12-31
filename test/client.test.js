@@ -180,6 +180,7 @@ test('console dictionaries cover tabs, groups, guide, connection and every field
     'guideOpenTab', 'guideDone', 'guideTodo', 'guideAllDone',
     // groups
     'promptsBudgetGroup', 'behaviorDigestGroup', 'behaviorSendGroup', 'styleGateGroup', 'styleGateGroupHint',
+    'jevGroup', 'jevWarning', 'jevKeySet', 'jevKeyUnset', 'jevKeyHintSet', 'jevKeyHintUnset',
     'accessHint', 'recallSwitchGroup', 'recallAdvancedGroup', 'recallAdvancedHint',
     'mediaDownloadGroup', 'mediaStickerGroup', 'mediaGalleryGroup', 'modelPathsGroup', 'modelPathsWarning',
     'apiEmbeddingGroup', 'apiEmbeddingWarning',
@@ -634,6 +635,136 @@ test('planTabOps keeps the API embedding secret write-only and validates its oth
     { op: 'set', path: ['apiEmbeddingEnabled'], value: true },
   ])
   assert.deepEqual(realm(planTabOps(media.fields, { apiEmbeddingEnabled: false }, base, all, true).ops), [])
+})
+
+test('jev decision wake fields register on the behavior tab with a marked secret key', () => {
+  const { FIELDS, TAB_DEFS, isSecretField, secretFieldSet, parseNumericDraft } = loadExports().__test
+  const names = ['jevEnabled', 'jevBaseUrl', 'jevModel', 'jevKey', 'jevTimeoutMs', 'jevScoreThreshold']
+  for (const name of names) assert.ok(FIELDS[name], `FIELDS.${name} exists`)
+  // Exactly one owning tab: all six live in the behavior save group.
+  for (const name of names) {
+    const owners = TAB_DEFS.filter(def => def.fields.includes(name))
+    assert.equal(owners.length, 1, `exactly one tab owns ${name}`)
+    assert.equal(owners[0].id, 'behavior', `${name} belongs to behavior`)
+  }
+  // Types/defaults/bounds mirror the config schema contract.
+  assert.deepEqual(realm(FIELDS.jevEnabled), { type: 'boolean', def: false })
+  assert.deepEqual(realm(FIELDS.jevBaseUrl), { type: 'text', def: '' })
+  assert.deepEqual(realm(FIELDS.jevModel), { type: 'text', def: '' })
+  assert.deepEqual(realm(FIELDS.jevKey), { type: 'text', def: '', secret: true })
+  assert.deepEqual(realm(FIELDS.jevTimeoutMs), { type: 'number', def: 10000, min: 1000, max: 120000, integer: true })
+  // The score threshold is a float: no integer flag, default 0.5 within 0..1.
+  assert.deepEqual(realm(FIELDS.jevScoreThreshold), { type: 'number', def: 0.5, min: 0, max: 1 })
+  assert.notEqual(FIELDS.jevScoreThreshold.integer, true)
+  // Secret marker: exactly the key field, recognized both from metadata and a Host view.secrets entry.
+  assert.equal(FIELDS.jevKey.secret, true)
+  for (const name of names) assert.equal(isSecretField(name), name === 'jevKey', `${name} secret marker`)
+  const view = { namespaces: [{ ns: 'qq-supervisor', secrets: [{ path: ['jevKey'], set: true }] }] }
+  assert.equal(isSecretField('jevKey', view), true)
+  assert.equal(isSecretField('jevBaseUrl', view), false)
+  assert.equal(secretFieldSet('jevKey', view), true)
+  assert.equal(secretFieldSet('jevKey', { namespaces: [{ ns: 'qq-supervisor', secrets: [{ path: ['jevKey'], set: false }] }] }), false)
+  assert.equal(secretFieldSet('jevKey', null), null)
+  assert.equal(secretFieldSet('jevKey', { namespaces: [{ ns: 'qq-supervisor' }] }), null)
+  // The old API embedding secret keeps its own marker, and a view that only
+  // declares jevKey does not mark apiEmbeddingKey as a secret from view data.
+  assert.equal(FIELDS.apiEmbeddingKey.secret, true)
+  assert.equal(isSecretField('apiEmbeddingKey', view), true)
+  // Float drafts parse: decimals accepted, empty clears, out-of-range/non-numeric invalid.
+  const threshold = FIELDS.jevScoreThreshold
+  assert.deepEqual(realm(parseNumericDraft('0.65', threshold)), { kind: 'set', value: 0.65 })
+  assert.deepEqual(realm(parseNumericDraft(' 0.5 ', threshold)), { kind: 'set', value: 0.5 })
+  assert.deepEqual(realm(parseNumericDraft('0', threshold)), { kind: 'set', value: 0 })
+  assert.deepEqual(realm(parseNumericDraft('1', threshold)), { kind: 'set', value: 1 })
+  assert.deepEqual(realm(parseNumericDraft('', threshold)), { kind: 'clear' })
+  assert.deepEqual(realm(parseNumericDraft('1.01', threshold)), { kind: 'invalid', reason: 'invalidRange' })
+  assert.deepEqual(realm(parseNumericDraft('-0.01', threshold)), { kind: 'invalid', reason: 'invalidRange' })
+  assert.deepEqual(realm(parseNumericDraft('abc', threshold)), { kind: 'invalid', reason: 'invalidNumber' })
+  // Integer field behavior is unchanged.
+  assert.deepEqual(realm(parseNumericDraft('10000', FIELDS.jevTimeoutMs)), { kind: 'set', value: 10000 })
+  assert.deepEqual(realm(parseNumericDraft('1.5', FIELDS.jevTimeoutMs)), { kind: 'invalid', reason: 'invalidInteger' })
+  assert.deepEqual(realm(parseNumericDraft('999', FIELDS.jevTimeoutMs)), { kind: 'invalid', reason: 'invalidRange' })
+  assert.deepEqual(realm(parseNumericDraft('120001', FIELDS.jevTimeoutMs)), { kind: 'invalid', reason: 'invalidRange' })
+})
+
+test('planTabOps keeps the jev secret write-only and saves the jev fields together', () => {
+  const { planTabOps, TAB_DEFS } = loadExports().__test
+  const behavior = TAB_DEFS.find(def => def.id === 'behavior')
+  const all = new Set(TAB_DEFS.flatMap(def => def.fields))
+  const base = {
+    jevEnabled: false,
+    jevBaseUrl: '',
+    jevModel: '',
+    jevTimeoutMs: 10000,
+    jevScoreThreshold: 0.5,
+  }
+  // The Host strips jevKey from every read: base has no jevKey at all.
+  // A blank draft must write NOTHING for the key — never an unset that would
+  // wipe the stored credential.
+  const blank = planTabOps(behavior.fields, { jevKey: '' }, base, all, true)
+  assert.equal(blank.invalid, false)
+  assert.deepEqual(realm(blank.ops), [])
+  assert.deepEqual(realm(planTabOps(behavior.fields, { jevKey: '   ' }, base, all, true).ops), [])
+  // Even when a stale snapshot somehow carried the old value, a blank draft still writes nothing.
+  assert.deepEqual(realm(planTabOps(behavior.fields, { jevKey: '' }, { ...base, jevKey: 'old-key' }, all, true).ops), [])
+  // An explicitly typed key is trimmed and set.
+  assert.deepEqual(realm(planTabOps(behavior.fields, { jevKey: '  sk-jev  ' }, base, all, true).ops), [
+    { op: 'set', path: ['jevKey'], value: 'sk-jev' },
+  ])
+  // Read-only document or a non-live field: the secret never writes.
+  assert.deepEqual(realm(planTabOps(behavior.fields, { jevKey: 'sk-jev' }, base, all, false).ops), [])
+  assert.deepEqual(realm(planTabOps(behavior.fields, { jevKey: 'sk-jev' }, base, new Set([...all].filter(name => name !== 'jevKey')), true).ops), [])
+  // A typed key rides together with the other changed fields of the tab.
+  const combined = planTabOps(behavior.fields, {
+    jevEnabled: true,
+    jevBaseUrl: ' https://ws-xxx.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/systemone ',
+    jevModel: ' decision-model ',
+    jevKey: 'sk-jev',
+    jevTimeoutMs: '15000',
+    jevScoreThreshold: '0.65',
+  }, base, all, true)
+  assert.equal(combined.invalid, false)
+  assert.deepEqual(realm(combined.ops), [
+    { op: 'set', path: ['jevEnabled'], value: true },
+    { op: 'set', path: ['jevBaseUrl'], value: 'https://ws-xxx.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/systemone' },
+    { op: 'set', path: ['jevModel'], value: 'decision-model' },
+    { op: 'set', path: ['jevKey'], value: 'sk-jev' },
+    { op: 'set', path: ['jevTimeoutMs'], value: 15000 },
+    { op: 'set', path: ['jevScoreThreshold'], value: 0.65 },
+  ])
+  // Float threshold: decimals accepted, bounds enforced, an invalid draft blocks the save.
+  assert.deepEqual(realm(planTabOps(behavior.fields, { jevScoreThreshold: '0.65' }, base, all, true).ops), [
+    { op: 'set', path: ['jevScoreThreshold'], value: 0.65 },
+  ])
+  assert.deepEqual(realm(planTabOps(behavior.fields, { jevScoreThreshold: '0.5' }, base, all, true).ops), [])
+  assert.equal(planTabOps(behavior.fields, { jevScoreThreshold: '1.5' }, base, all, true).invalid, true)
+  assert.equal(planTabOps(behavior.fields, { jevScoreThreshold: '-0.1' }, base, all, true).invalid, true)
+  const blocked = planTabOps(behavior.fields, { jevScoreThreshold: 'abc', jevTimeoutMs: '20000' }, base, all, true)
+  assert.equal(blocked.invalid, true)
+  assert.deepEqual(realm(blocked.ops), [{ op: 'set', path: ['jevTimeoutMs'], value: 20000 }])
+  // Integer timeout bounds mirror the schema.
+  assert.equal(planTabOps(behavior.fields, { jevTimeoutMs: '1.5' }, base, all, true).invalid, true)
+  assert.equal(planTabOps(behavior.fields, { jevTimeoutMs: '999' }, base, all, true).invalid, true)
+  assert.equal(planTabOps(behavior.fields, { jevTimeoutMs: '120001' }, base, all, true).invalid, true)
+  // Clearing numeric drafts unsets stored overrides and writes nothing when unset.
+  assert.deepEqual(realm(planTabOps(behavior.fields, { jevTimeoutMs: '', jevScoreThreshold: '' },
+    { ...base, jevTimeoutMs: 20000, jevScoreThreshold: 0.8 }, all, true).ops), [
+    { op: 'unset', path: ['jevTimeoutMs'] },
+    { op: 'unset', path: ['jevScoreThreshold'] },
+  ])
+  assert.deepEqual(realm(planTabOps(behavior.fields, { jevTimeoutMs: '', jevScoreThreshold: '' }, {}, all, true).ops), [])
+  // Empty URL/model drafts clear an override; typed values are trimmed.
+  assert.deepEqual(realm(planTabOps(behavior.fields, { jevBaseUrl: '', jevModel: '  ' },
+    { ...base, jevBaseUrl: 'https://x/systemone', jevModel: 'decision-model' }, all, true).ops), [
+    { op: 'unset', path: ['jevBaseUrl'] },
+    { op: 'unset', path: ['jevModel'] },
+  ])
+  // Enabled is a plain boolean switch: only a change from the saved state writes.
+  assert.deepEqual(realm(planTabOps(behavior.fields, { jevEnabled: true }, base, all, true).ops), [
+    { op: 'set', path: ['jevEnabled'], value: true },
+  ])
+  assert.deepEqual(realm(planTabOps(behavior.fields, { jevEnabled: false }, base, all, true).ops), [])
+  assert.equal(planTabOps(behavior.fields, { jevEnabled: 'yes' }, base, all, true).ops.length, 0)
 })
 
 test('setup guide steps derive defensively from the status payload', () => {

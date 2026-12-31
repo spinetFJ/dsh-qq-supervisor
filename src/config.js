@@ -64,6 +64,12 @@ export const DEFAULT_CONFIG = {
   apiEmbeddingDimensions: 0,
   apiEmbeddingTimeoutMs: 30_000,
   apiEmbeddingBatchSize: 16,
+  jevEnabled: false,
+  jevBaseUrl: '',
+  jevModel: '',
+  jevKey: '',
+  jevTimeoutMs: 10_000,
+  jevScoreThreshold: 0.5,
   sendRecallTimeoutMs: 30_000,
   sendRecallMemoryReasoningMinSimilarity: 0.67,
   sendRecallMemoryTextMinSimilarity: 0.66,
@@ -218,6 +224,18 @@ export const Config = z.object({
     .description('Timeout in milliseconds for one remote embedding request batch. Volatile: applies without reload.'),
   apiEmbeddingBatchSize: z.number().step(1).min(1).max(2_048).default(DEFAULT_CONFIG.apiEmbeddingBatchSize).volatile()
     .description('Maximum number of inputs sent in one remote embedding request. Volatile: applies without reload.'),
+  jevEnabled: z.boolean().default(DEFAULT_CONFIG.jevEnabled).volatile()
+    .description('Enable the Bailian jev custom decision gate for 5-minute group digests. When on and jevBaseUrl/jevModel/jevKey are all set, every digest item is scored by jev before waking the supervisor: score >= jevScoreThreshold wakes the LLM with the decision result prefixed to the digest; below it the digest item is dropped without waking (history archive is unaffected). When off or incomplete, digests behave as before. Immediate messages, reminders and approvals never go through jev. Volatile: applies without reload. Privacy: the gate sends this digest batch (chat ids, sender ids/names, message text, window) to the configured remote jev endpoint on every digest tick, so enable it only for endpoints you trust.'),
+  jevBaseUrl: z.string().default(DEFAULT_CONFIG.jevBaseUrl).volatile()
+    .description('Full jev decision endpoint URL (for example https://<region>.dashscope.aliyuncs.com/api/v1/services/.../systemone), used exactly as given: no path is appended or rewritten. Empty disables the gate. The API key is never part of this URL. Volatile: applies without reload.'),
+  jevModel: z.string().default(DEFAULT_CONFIG.jevModel).volatile()
+    .description('Model id sent in the jev request body (the "model" field). Empty disables the gate. Volatile: applies without reload.'),
+  jevKey: z.string().default(DEFAULT_CONFIG.jevKey).volatile().role('secret')
+    .description('Bailian API key for the jev decision endpoint, sent only as an Authorization: Bearer header. Write-only: the settings view masks it, an empty save keeps the stored value, and it is never logged or included in error messages. Empty disables the gate. Volatile: applies without reload.'),
+  jevTimeoutMs: z.number().step(1).min(1_000).max(120_000).default(DEFAULT_CONFIG.jevTimeoutMs).volatile()
+    .description('Timeout in milliseconds for one jev decision request (1000-120000, default 10000). On timeout or error the digest fails open: the original digest wakes the supervisor unchanged. Volatile: applies without reload.'),
+  jevScoreThreshold: z.number().min(0).max(1).default(DEFAULT_CONFIG.jevScoreThreshold).volatile()
+    .description('jev confidence threshold for waking the supervisor on a digest (0-1, default 0.5). A score >= threshold wakes; a lower score drops the digest item. Float values are kept as-is (no integer rounding). Volatile: applies without reload.'),
   sendRecallTimeoutMs: z.number().step(100).min(200).max(120_000).default(DEFAULT_CONFIG.sendRecallTimeoutMs).volatile()
     .description('Total wait budget for one pre-send thought-side memory recall (default 30000 ms; enough to wait through the shared sticker/VL model prewarm on the RTX 5060). Timeout/failure still fail open and let the original send through. Volatile: applies without reload.'),
   sendRecallMemoryReasoningMinSimilarity: z.number().min(0).max(1).default(DEFAULT_CONFIG.sendRecallMemoryReasoningMinSimilarity).volatile()
@@ -399,6 +417,12 @@ export function resolveConfig(input) {
     apiEmbeddingDimensions: Number(get('apiEmbeddingDimensions', defaults.apiEmbeddingDimensions)),
     apiEmbeddingTimeoutMs: Number(get('apiEmbeddingTimeoutMs', defaults.apiEmbeddingTimeoutMs)),
     apiEmbeddingBatchSize: Number(get('apiEmbeddingBatchSize', defaults.apiEmbeddingBatchSize)),
+    jevEnabled: get('jevEnabled', defaults.jevEnabled) === true,
+    jevBaseUrl: String(get('jevBaseUrl', defaults.jevBaseUrl) ?? '').trim(),
+    jevModel: String(get('jevModel', defaults.jevModel) ?? '').trim(),
+    jevKey: String(get('jevKey', defaults.jevKey) ?? '').trim(),
+    jevTimeoutMs: Number(get('jevTimeoutMs', defaults.jevTimeoutMs)),
+    jevScoreThreshold: Number(get('jevScoreThreshold', defaults.jevScoreThreshold)),
     sendRecallTimeoutMs: Number(get('sendRecallTimeoutMs', defaults.sendRecallTimeoutMs)),
     sendRecallMemoryReasoningMinSimilarity: Number(get('sendRecallMemoryReasoningMinSimilarity', defaults.sendRecallMemoryReasoningMinSimilarity)),
     sendRecallMemoryTextMinSimilarity: Number(get('sendRecallMemoryTextMinSimilarity', defaults.sendRecallMemoryTextMinSimilarity)),
@@ -636,6 +660,7 @@ export function resolveConfig(input) {
     ['apiEmbeddingDimensions', 0, 4_096],
     ['apiEmbeddingTimeoutMs', 1_000, 120_000],
     ['apiEmbeddingBatchSize', 1, 2_048],
+    ['jevTimeoutMs', 1_000, 120_000],
     ['actionTimeoutMs', 500, 300_000],
   ]) liveInt(key, min, max)
   for (const [key, min, max] of [
@@ -651,6 +676,7 @@ export function resolveConfig(input) {
     ['sendRecallMemoryTextMinSimilarity', 0, 1],
     ['sendRecallSlangReasoningMinSimilarity', 0, 1],
     ['sendRecallSlangTextMinSimilarity', 0, 1],
+    ['jevScoreThreshold', 0, 1],
   ]) liveFloat(key, min, max)
   for (const key of [
     'reactionSyncEnabled',
@@ -665,6 +691,7 @@ export function resolveConfig(input) {
     'sessionCompletionNotify',
   ]) liveBool(key)
   liveBool('apiEmbeddingEnabled', true)
+  liveBool('jevEnabled', true)
   liveBool('localEmbeddingEnabled')
   liveBool('mediaDownloadAmbient', true)
   liveTrimmedString('localDocsDir', true)
@@ -673,6 +700,9 @@ export function resolveConfig(input) {
   liveTrimmedString('apiEmbeddingBaseUrl')
   liveTrimmedString('apiEmbeddingModel')
   liveTrimmedString('apiEmbeddingKey')
+  liveTrimmedString('jevBaseUrl')
+  liveTrimmedString('jevModel')
+  liveTrimmedString('jevKey')
   Object.defineProperty(resolved, 'apiEmbeddingFormat', {
     enumerable: true,
     configurable: true,

@@ -402,6 +402,14 @@ export function buildStatusTool(runtime) {
           paused: runtime.reloadPaused === true,
           ...(runtime.lastSelfReloadGuard === undefined ? {} : { last: runtime.lastSelfReloadGuard }),
         },
+        jevGate: {
+          enabled: runtime.config.jevEnabled === true,
+          configured: String(runtime.config.jevBaseUrl ?? '').trim().length > 0
+            && String(runtime.config.jevModel ?? '').trim().length > 0
+            && String(runtime.config.jevKey ?? '').trim().length > 0,
+          threshold: Number(runtime.config.jevScoreThreshold),
+          ...(runtime.lastJevDecision === undefined ? {} : { last: runtime.lastJevDecision }),
+        },
       }
       try {
         state.historySemantic = await runtime.historySemanticStatus()
